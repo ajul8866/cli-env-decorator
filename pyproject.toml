@@ -1,25 +1,61 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "cli-env-decorator"
 version = "0.1.0"
-authors = [
-  { name="Author Name", email="author@example.com" },
-]
 description = "A CLI tool to fetch and display environment secrets from a file into terminal decoration."
 readme = "README.md"
 requires-python = ">=3.8"
+license = {text = "MIT"}
+authors = [
+    {name = "CLI Env Decorator Team", email = "dev@example.com"}
+]
+keywords = ["cli", "environment", "secrets", "dotenv", "terminal"]
 classifiers = [
-    "Programming Language :: Python :: 3",
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
-    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: System :: Systems Administration",
+    "Topic :: Terminals",
+]
+dependencies = [
+    "python-dotenv",
+    "click",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "black",
+    "flake8",
+    "mypy",
 ]
 
 [project.scripts]
-cenvd = "cli_env_decorator.main:main"
+cli-env-decorator = "cli_env_decorator.main:cli"
+
+[project.urls]
+Homepage = "https://github.com/example/cli-env-decorator"
+Repository = "https://github.com/example/cli-env-decorator.git"
+"Bug Tracker" = "https://github.com/example/cli-env-decorator/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["cli_env_decorator*"]
+
+[tool.black]
+line-length = 88
+target-version = ['py38']
+
+[tool.mypy]
+python_version = "3.8"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
