@@ -1,101 +1,96 @@
-"""Configuration management for cli-env-decorator."""
+from __future__ import annotations
 
 import os
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence
+
+from pydantic import BaseModel, Field, ValidationError, validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-class DisplayConfig:
-    """Manages the display configuration from a config file."""
+class DisplayConfig(BaseModel):
+    """Configuration for how environment variables are displayed."""
 
-    def __init__(self, config: Optional[Dict[str, Any]] = None):
-        """
-        Initialize the display configuration.
-        
+    # Keys to display from the loaded environment variables
+    keys: Sequence[str] = Field(
+        default_factory=list,
+        description="List of environment variable keys to display. Supports .NET style nested keys with ':'.",
+    )
+
+    # Display formatting
+    show_keys: bool = Field(
+        default=True,
+        description="Whether to show the variable keys in the display. If False, only values are shown.",
+    )
+
+    # Separator between key and value
+    separator: str = Field(
+        default="=",
+        description="String to use as a separator between the key and value.",
+    )
+
+    # Border style for the footer
+    border_style: str = Field(
+        default="single",
+        description="Style for the footer border ('single', 'double', 'none').",
+    )
+
+    # Colors (using standard terminal color names)
+    key_color: Optional[str] = Field(
+        default="cyan",
+        description="Terminal color for the keys (e.g., 'red', 'green', 'cyan', 'bold').",
+    )
+    value_color: Optional[str] = Field(
+        default=None,
+        description="Terminal color for the values. If None, uses the terminal's default.",
+    )
+
+    @validator("keys")
+    def keys_must_not_be_empty(cls, v):
+        if not v:
+            raise ValueError("'keys' cannot be empty. Provide at least one key to display.")
+        return list(v)
+
+
+class AppConfig(BaseSettings):
+    """Overall application configuration, loaded from a file."""
+
+    display: DisplayConfig = Field(
+        default_factory=DisplayConfig,
+        description="Configuration for displaying environment variables.",
+    )
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_nested_delimiter="__",
+        # This allows pydantic to populate display fields from FLAT env vars
+        # e.g., CLI_ENV_DECORATOR__DISPLAY__KEYS="KEY1,KEY2"
+        env_prefix="CLI_ENV_DECORATOR",
+        extra="forbid",
+        case_sensitive=False,
+    )
+
+    @classmethod
+    def load_from_path(cls, config_path: str) -> AppConfig:
+        """Loads configuration from a specified TOML file path.
+
         Args:
-            config: A dictionary with display configuration.
-        """
-        self.config = config or {}
-        self.variable_names = self.config.get('display_variables', [])
-        self.groupings = self.config.get('variable_groupings', {})
+            config_path: The path to the TOML configuration file.
 
-    def get_variables_to_display(self) -> List[str]:
-        """
-        Get the list of environment variable names to display.
-        
         Returns:
-            A list of variable names.
-        """
-        return list(self.variable_names)
+            An instance of AppConfig.
 
-    def get_grouped_variables(self) -> Dict[str, str]:
-        """
-        Get the grouped variables configuration.
-        
-        Returns:
-            A dictionary mapping group names to variables.
-        """
-        return dict(self.groupings)
-
-
-class ConfigParser:
-    """Parses configuration files for cli-env-decorator."""
-
-    def __init__(self, config_path: Optional[str] = None):
-        """
-        Initialize the configuration parser.
-        
-        Args:
-            config_path: Path to the configuration file.
-        """
-        self.config_path = config_path or os.path.join(os.getcwd(), '.env-decorator.json')
-
-    def load_config(self) -> DisplayConfig:
-        """
-        Load configuration from the config file.
-        
-        Returns:
-            A DisplayConfig instance.
-            
         Raises:
-            FileNotFoundError: If the config file doesn't exist.
-            ValueError: If the config file is malformed.
+            FileNotFoundError: If the config file does not exist.
+            ValidationError: If the config file is invalid.
         """
-        if not os.path.exists(self.config_path):
-            # Create a default config file
-            self.create_default_config()
-            return DisplayConfig()
+        if not os.path.exists(config_path):
+            raise FileNotFoundError(f"Configuration file not found: {config_path}")
 
         try:
-            import json
-            with open(self.config_path, 'r') as f:
-                config = json.load(f)
-            return DisplayConfig(config)
-        except json.JSONDecodeError as e:
-            raise ValueError(f"Invalid JSON in config file {self.config_path}: {e}")
+            return cls(_env_file=config_path)  # type: ignore
+        except ValidationError as e:
+            raise ValidationError(f"Invalid configuration in {config_path}", e.errors())
         except Exception as e:
-            raise ValueError(f"Error reading config file {self.config_path}: {e}")
-
-    def create_default_config(self) -> None:
-        """
-        Create a default configuration file.
-        
-        Returns:
-            None
-        """
-        default_config = {
-            "display_variables": [],
-            "variable_groupings": {
-                "ConnectionStrings": "ConnectionStrings"
-            },
-            "style": {
-                "border_color": "blue",
-                "text_color": "white"
-            }
-        }
-
-        try:
-            import json
-            with open(self.config_path, 'w') as f:
-                json.dump(default_config, f, indent=2)
-        except Exception as e:
-            raise ValueError(f"Error creating default config file {self.config_path}: {e}")
+            # Catch potential errors from toml library or other issues
+            raise ValueError(f"Could not parse configuration file {config_path}: {e}")
