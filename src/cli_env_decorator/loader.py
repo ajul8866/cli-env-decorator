@@ -1,155 +1,71 @@
-"""Core module for loading and parsing environment files."""
-
 import os
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Dict, Any
 
 
-class EnvFileParseError(Exception):
-    """Custom exception for errors during env file parsing."""
-    pass
+class EnvLoader:
+    """Loads environment variables from a specified file."""
 
+    def __init__(self, source_file: str = ".env"):
+        """Initialize the loader with a source file.
+        
+        Args:
+            source_file: Path to the environment file (default: .env)
+        """
+        self.source_file = Path(source_file)
 
-def load_env_file(file_path: str) -> Dict[str, str]:
-    """
-    Load key-value pairs from a specified environment file.
-
-    Supports basic .env file format with comments and common edge cases.
-    Lines starting with '#' are treated as comments.
-    Empty lines are ignored.
-    Variables without an assigned value are ignored.
-
-    Args:
-        file_path: The absolute or relative path to the environment file.
-
-    Returns:
-        A dictionary containing the key-value pairs from the file.
-
-    Raises:
-        FileNotFoundError: If the specified file_path does not exist.
-        IsADirectoryError: If the file_path points to a directory.
-        EnvFileParseError: If a line in the file is malformed.
-    """
-    if not os.path.exists(file_path):
-        raise FileNotFoundError(f"Environment file not found at: {file_path}")
-    
-    if not os.path.isfile(file_path):
-        raise IsADirectoryError(f"Specified path is a directory, not a file: {file_path}")
-
-    env_vars = {}
-    try:
-        with open(file_path, 'r', encoding='utf-8') as f:
-            for i, line in enumerate(f, 1):
+    def load(self) -> Dict[str, Any]:
+        """Load variables from the source file.
+        
+        Returns:
+            Dictionary of environment variables
+            
+        Raises:
+            FileNotFoundError: If source file doesn't exist
+        """
+        if not self.source_file.exists():
+            raise FileNotFoundError(f"Environment file not found: {self.source_file}")
+            
+        env_vars = {}
+        with open(self.source_file, 'r', encoding='utf-8') as f:
+            for line in f:
                 line = line.strip()
-
-                # Ignore comments and empty lines
+                # Skip comments and empty lines
                 if not line or line.startswith('#'):
                     continue
-
-                # Split on the first '=' to get key and value
-                if '=' not in line:
-                    raise EnvFileParseError(
-                        f"Invalid line in env file '{file_path}' at line {i}: '{line}'. "
-                        "Expected a key-value pair separated by '='."
-                    )
-                
-                key, value = line.split('=', 1)
-                key = key.strip()
-                value = value.strip()
-                
-                # Remove optional surrounding quotes from value
-                if (value.startswith('"') and value.endswith('"')) or \
-                   (value.startswith("'") and value.endswith("'")):
-                    value = value[1:-1]
-
-                if key:  # Ensure key is not empty after stripping
+                    
+                # Parse key=value pairs
+                if '=' in line:
+                    key, value = line.split('=', 1)
+                    key = key.strip()
+                    value = value.strip().strip('"\'')
                     env_vars[key] = value
+                    
+        return env_vars
 
-    except OSError as e:
-        raise FileNotFoundError(f"Could not read environment file at: {file_path}") from e
-    
-    return env_vars
-
-
-def get_filtered_vars(
-    env_vars: Dict[str, str], 
-    keys_to_show: List[str]
-) -> Dict[str, str]:
-    """
-    Filter a dictionary of environment variables to include only specific keys.
-
-    Args:
-        env_vars: The full dictionary of loaded environment variables.
-        keys_to_show: A list of keys to include in the output.
-
-    Returns:
-        A new dictionary containing only the variables specified in keys_to_show.
-        Keys not found in env_vars are simply ignored.
-    """
-    return {key: env_vars.get(key) for key in keys_to_show if key in env_vars}
-
-
-def group_dotnet_keys(
-    env_vars: Dict[str, str], 
-    group_prefix: str
-) -> Dict[str, Dict[str, str]]:
-    """
-    Group .NET-style configuration keys (e.g., 'ConnectionStrings__DefaultConnection').
-
-    This function transforms flat keys into a nested dictionary structure.
-
-    Args:
-        env_vars: A dictionary of environment variables, potentially with
-                  .NET-style keys using '__' or ':' as a separator.
-        group_prefix: The prefix of the group to extract (e.g., 'ConnectionStrings').
-                      Only keys starting with this prefix will be grouped.
-
-    Returns:
-        A dictionary where the top-level key is the group_prefix, and its value
-        is another dictionary containing the grouped key-value pairs.
-    """
-    grouped_vars: Dict[str, Dict[str, str]] = {}
-    for key, value in env_vars.items():
-        # Check if the key should be grouped
-        separator = '__' if '__' in key else ':'
-        parts = key.split(separator)
+    def get_nested_value(self, data: Dict[str, Any], key: str) -> str:
+        """Get nested value from environment variables, supporting .NET-style grouping.
         
-        if len(parts) > 1 and parts[0] == group_prefix:
-            if group_prefix not in grouped_vars:
-                grouped_vars[group_prefix] = {}
-            # The grouped key is the part after the prefix
-            grouped_key = separator.join(parts[1:])
-            grouped_vars[group_prefix][grouped_key] = value
+        Args:
+            data: Dictionary of environment variables
+            key: Key to retrieve (supports dot notation like 'ConnectionStrings:DefaultConnection')
             
-    return grouped_vars
-
-
-def resolve_env_var_value(value: str) -> str:
-    """
-    Resolve environment variable substitutions like ${VAR_NAME}.
-
-    If a value contains a substring of the form ${VAR_NAME}, it will be
-    replaced by the value of the environment variable VAR_NAME. If the
-    environment variable is not set, it will be replaced with an empty string.
-
-    Args:
-        value: The string value from the env file.
-
-    Returns:
-        The resolved string with substitutions applied.
-    """
-    if '${' not in value:
-        return value
-    
-    start = value.find('${')
-    end = value.find('}', start + 2)
-    
-    while start != -1 and end != -1:
-        env_var_name = value[start + 2:end]
-        replacement = os.getenv(env_var_name, '')
-        value = value[:start] + replacement + value[end + 1:]
+        Returns:
+            The value associated with the key
+            
+        Raises:
+            KeyError: If the key is not found
+        """
+        # Handle .NET-style grouping (e.g., 'ConnectionStrings:DefaultConnection')
+        if ':' in key:
+            prefix, suffix = key.split(':', 1)
+            # Look for variables with the prefix (e.g., 'ConnectionStrings__DefaultConnection')
+            full_key = f"{prefix}__{suffix}"
+            if full_key in data:
+                return data[full_key]
         
-        # Look for the next substitution
-        start = value.find('${', start)
-        end = value.find('}', start + 2)
-
-    return value
+        # Fallback to direct key lookup
+        if key not in data:
+            raise KeyError(f"Environment variable '{key}' not found")
+            
+        return data[key]

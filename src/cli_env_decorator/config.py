@@ -1,96 +1,66 @@
-from __future__ import annotations
-
+from dataclasses import dataclass, field
+from typing import Dict, Any, List, Optional
 import os
-from typing import Dict, List, Optional, Sequence
-
-from pydantic import BaseModel, Field, ValidationError, validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+import json
+from pathlib import Path
 
 
-class DisplayConfig(BaseModel):
-    """Configuration for how environment variables are displayed."""
-
-    # Keys to display from the loaded environment variables
-    keys: Sequence[str] = Field(
-        default_factory=list,
-        description="List of environment variable keys to display. Supports .NET style nested keys with ':'.",
-    )
-
-    # Display formatting
-    show_keys: bool = Field(
-        default=True,
-        description="Whether to show the variable keys in the display. If False, only values are shown.",
-    )
-
-    # Separator between key and value
-    separator: str = Field(
-        default="=",
-        description="String to use as a separator between the key and value.",
-    )
-
-    # Border style for the footer
-    border_style: str = Field(
-        default="single",
-        description="Style for the footer border ('single', 'double', 'none').",
-    )
-
-    # Colors (using standard terminal color names)
-    key_color: Optional[str] = Field(
-        default="cyan",
-        description="Terminal color for the keys (e.g., 'red', 'green', 'cyan', 'bold').",
-    )
-    value_color: Optional[str] = Field(
-        default=None,
-        description="Terminal color for the values. If None, uses the terminal's default.",
-    )
-
-    @validator("keys")
-    def keys_must_not_be_empty(cls, v):
-        if not v:
-            raise ValueError("'keys' cannot be empty. Provide at least one key to display.")
-        return list(v)
-
-
-class AppConfig(BaseSettings):
-    """Overall application configuration, loaded from a file."""
-
-    display: DisplayConfig = Field(
-        default_factory=DisplayConfig,
-        description="Configuration for displaying environment variables.",
-    )
-
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        env_nested_delimiter="__",
-        # This allows pydantic to populate display fields from FLAT env vars
-        # e.g., CLI_ENV_DECORATOR__DISPLAY__KEYS="KEY1,KEY2"
-        env_prefix="CLI_ENV_DECORATOR",
-        extra="forbid",
-        case_sensitive=False,
-    )
+@dataclass
+class DecoratorConfig:
+    """Configuration for the CLI environment decorator."""
+    
+    # Which variables to display
+    display_vars: List[str] = field(default_factory=lambda: ["DATABASE_URL", "API_KEY"])
+    
+    # Custom aliases for variables (e.g., {"DATABASE_URL": "DB"})
+    aliases: Dict[str, str] = field(default_factory=dict)
+    
+    # Custom format strings
+    format: str = "{key}: {value}"
+    
+    # Colors (for terminal support)
+    colors: Dict[str, str] = field(default_factory=lambda: {
+        "key": "cyan",
+        "value": "green"
+    })
+    
+    # Environment file to load from
+    env_file: str = ".env"
 
     @classmethod
-    def load_from_path(cls, config_path: str) -> AppConfig:
-        """Loads configuration from a specified TOML file path.
-
+    def from_file(cls, config_path: str = ".cli_decorator.json") -> 'DecoratorConfig':
+        """Load configuration from a JSON file.
+        
         Args:
-            config_path: The path to the TOML configuration file.
-
+            config_path: Path to the configuration file
+            
         Returns:
-            An instance of AppConfig.
-
+            DecoratorConfig instance
+            
         Raises:
-            FileNotFoundError: If the config file does not exist.
-            ValidationError: If the config file is invalid.
+            FileNotFoundError: If config file doesn't exist
+            json.JSONDecodeError: If config file is invalid JSON
         """
-        if not os.path.exists(config_path):
-            raise FileNotFoundError(f"Configuration file not found: {config_path}")
-
-        try:
-            return cls(_env_file=config_path)  # type: ignore
-        except ValidationError as e:
-            raise ValidationError(f"Invalid configuration in {config_path}", e.errors())
-        except Exception as e:
-            # Catch potential errors from toml library or other issues
-            raise ValueError(f"Could not parse configuration file {config_path}: {e}")
+        path = Path(config_path)
+        if not path.exists():
+            # Create default config if it doesn't exist
+            default_config = cls()
+            default_config.save_to_file(config_path)
+            return default_config
+            
+        with open(path, 'r', encoding='utf-8') as f:
+            try:
+                data = json.load(f)
+                return cls(**data)
+            except json.JSONDecodeError as e:
+                raise json.JSONDecodeError(f"Invalid JSON in {config_path}", e.doc, e.pos)
+    
+    def save_to_file(self, config_path: str) -> None:
+        """Save configuration to a JSON file.
+        
+        Args:
+            config_path: Path to save the configuration
+        """
+        path = Path(config_path)
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(self.__dict__, f, indent=2)
