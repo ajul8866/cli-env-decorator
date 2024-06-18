@@ -1,144 +1,71 @@
-"""
-Manages the application and removal of the terminal decoration.
-"""
+"""Terminal decorator for displaying environment variables."""
 
-from __future__ import annotations
-
+import os
 import sys
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from .config import Config
-from .environment import Environment
-from .terminal import Display
+from .environment import EnvironmentManager
+from .renderer import TerminalRenderer
 
 
-class Decorator:
-    """
-    Manages the decoration process for a terminal.
+class EnvironmentDecorator:
+    """Decorates terminal output with environment variable information."""
 
-    This class is the main controller that uses the Environment, Config,
-    and Display components to read and display environment variables.
-    """
-
-    def __init__(self, config: Optional[Config] = None):
-        self._config: Config = config or Config()
-        self._display: Display = Display(self._config)
-        self._active_decoration_id: Optional[int] = None
-
-    def apply(self, env_vars: Dict[str, str]) -> None:
-        """
-        Apply the decoration to the terminal with the given environment variables.
+    def __init__(self, config_path: Optional[str] = None):
+        """Initialize the decorator with optional config path.
 
         Args:
-            env_vars: The environment variables to display.
+            config_path: Path to configuration file
         """
-        self.clear()  # Ensure any old decoration is removed
+        self.config = Config(config_path)
+        self.env_manager = EnvironmentManager(self.config.env_file)
+        self.renderer = TerminalRenderer()
+        self._displayed_vars: List[str] = []
 
-        # Filter the environment variables based on the configuration
-        display_vars = {
-            key: val
-            for key, val in env_vars.items()
-            if self._config.should_display(key)
-        }
+    def load_environment(self, env_file: Optional[str] = None) -> Dict[str, str]:
+        """Load environment variables from file.
+
+        Args:
+            env_file: Optional path to environment file
+
+        Returns:
+            Dictionary of loaded environment variables
+        """
+        if env_file:
+            self.env_manager = EnvironmentManager(env_file)
         
-        if not display_vars:
-            # Nothing to display, so do nothing
-            return
+        return self.env_manager.load()
 
-        # Apply the new decoration and store its ID
-        decoration_id = self._display.display(
-            self._config.get_format(), display_vars
-        )
-        self._active_decoration_id = decoration_id
+    def display_variables(self, vars_to_display: Optional[List[str]] = None) -> None:
+        """Display selected environment variables in terminal footer.
 
-    def clear(self) -> None:
+        Args:
+            vars_to_display: List of variable names to display
         """
-        Clear the current decoration from the terminal if it exists.
-        """
-        if self._active_decoration_id is not None:
-            self._display.clear(self._active_decoration_id)
-            self._active_decoration_id = None
+        env_vars = self.env_manager.get_all()
+        
+        # Filter variables if specified
+        if vars_to_display:
+            env_vars = {k: v for k, v in env_vars.items() if k in vars_to_display}
+        elif self.config.display_vars:
+            env_vars = {k: v for k, v in env_vars.items() if k in self.config.display_vars}
+        
+        # Render and display
+        rendered = self.renderer.render_vars(env_vars, self.config.group)
+        footer = self.renderer.format_footer(rendered)
+        
+        if footer:
+            print("\n" + footer, file=sys.stderr)
+            self._displayed_vars = [k for k, _ in rendered]
 
-    def __enter__(self):
-        # Context manager entry: load environment and apply decoration
-        env = Environment(self._config.env_file)
-        all_vars = env.get_all()
-        self.apply(all_vars)
-        return self
+    @property
+    def displayed_variables(self) -> List[str]:
+        """Get list of variables currently displayed."""
+        return self._displayed_vars.copy()
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        # Context manager exit: clear the decoration
-        self.clear()
-        # Do not suppress exceptions
-        return False
-
-
-def _handle_decorator_exception(func):
-    """Decorator to handle exceptions from the Decorator class gracefully."""
-
-    def wrapper(*args, **kwargs):
-        try:
-            return func(*args, **kwargs)
-        except Exception as e:
-            print(
-                f"Error: cli-env-decorator failed - {e}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-
-    return wrapper
-
-
-def run_decorator() -> None:
-    """
-    Entry point to run the decoration process from command line arguments.
-
-    This function parses arguments, creates a Config and Decorator, and then
-    uses the decorator as a context manager. It is designed to be used as
-    a command-line tool.
-    """
-    import argparse
-
-    parser = argparse.ArgumentParser(
-        prog="cli-env-decorator",
-        description="Display environment variables in a terminal footer.",
-    )
-    parser.add_argument(
-        "command",
-        nargs="+",
-        help="The command to run with the decorated environment.",
-    )
-    parser.add_argument(
-        "--config",
-        "-c",
-        dest="config_file",
-        help="Path to the configuration file.",
-    )
-    parser.add_argument(
-        "--env",
-        "-e",
-        dest="env_file",
-        help="Path to the environment file (.env).",
-    )
-
-    args = parser.parse_args()
-
-    if not args.command:
-        parser.error("A command to execute is required.")
-
-    try:
-        config = Config.from_file(args.config_file) if args.config_file else Config()
-        if args.env_file:
-            config.env_file = args.env_file
-    except Exception as e:
-        print(f"Error loading configuration: {e}", file=sys.stderr)
-        sys.exit(1)
-
-    with _handle_decorator_exception(Decorator(config)):
-        # This is a placeholder for now; actual command execution
-        # will be implemented in the cli module.
-        pass
-
-
-if __name__ == "__main__":
-    run_decorator()
+    def clear_display(self) -> None:
+        """Clear the displayed variables."""
+        if self._displayed_vars:
+            print("\033[F\033[K" * len(self._displayed_vars), end="", file=sys.stderr)
+            self._displayed_vars.clear()

@@ -1,110 +1,69 @@
-import shutil
-from typing import Dict, List, Optional
+"""Terminal utilities for CLI environment decorator."""
+
+import os
+import sys
+from typing import Optional
 
 
-class TerminalDecorator:
-    """Manages displaying environment variables as a terminal decoration."""
+class TerminalInfo:
+    """Provides information about the current terminal."""
 
-    def __init__(self, max_width: Optional[int] = None):
-        self.terminal_width = max_width or shutil.get_terminal_size().columns
-        self._current_decoration: Optional[str] = None
+    @staticmethod
+    def get_width() -> int:
+        """Get terminal width in characters.
 
-    def _build_line(self, content: str, fill_char: str = ' ', align: str = 'left') -> str:
-        """Builds a single line of the decoration."""
-        if len(content) > self.terminal_width:
-            content = content[: self.terminal_width - 3] + '...'
-        
-        padding_length = self.terminal_width - len(content)
-        
-        if align == 'center':
-            left_pad = padding_length // 2
-            right_pad = padding_length - left_pad
-            return fill_char * left_pad + content + fill_char * right_pad
-        elif align == 'right':
-            return fill_char * padding_length + content
-        else: # left
-            return content + fill_char * padding_length
+        Returns:
+            Terminal width or default if not determinable
+        """
+        try:
+            # Try to get terminal size from os module
+            size = os.get_terminal_size()
+            return size.columns
+        except OSError:
+            # Fallback to environment variable or default
+            return int(os.environ.get('COLUMNS', 80))
 
-    def _format_variables(self, env_vars: Dict[str, str], hidden_vars: List[str], group_prefixes: List[str]) -> str:
-        """Formats the environment variables for display."""
-        lines = []
-        
-        visible_vars = {k: v for k, v in env_vars.items() if k not in hidden_vars}
-        
-        # Group variables if prefixes are specified
-        if group_prefixes:
-            grouped_vars = {}
-            ungrouped_vars = {}
-            for key, value in visible_vars.items():
-                found_group = False
-                for prefix in group_prefixes:
-                    if key.startswith(prefix):
-                        grouped_vars.setdefault(prefix, {})[key[len(prefix):]] = value
-                        found_group = True
-                        break
-                if not found_group:
-                    ungrouped_vars[key] = value
-            
-            for prefix, group in grouped_vars.items():
-                if group:
-                    # Sort by key within the group
-                    sorted_group = sorted(group.items())
-                    group_line = f" {prefix}: "
-                    group_line += " | ".join([f"{k}={v}" for k, v in sorted_group])
-                    lines.append(group_line)
-            
-            if ungrouped_vars:
-                # Sort ungrouped variables
-                sorted_ungrouped = sorted(ungrouped_vars.items())
-                line = " " + " | ".join([f"{k}={v}" for k, v in sorted_ungrouped])
-                lines.append(line)
-        else:
-            # Simple ungrouped display
-            sorted_vars = sorted(visible_vars.items())
-            if sorted_vars:
-                line = " " + " | ".join([f"{k}={v}" for k, v in sorted_vars])
-                lines.append(line)
-        
-        return "\n".join(lines) if lines else ""
+    @staticmethod
+    def get_height() -> int:
+        """Get terminal height in lines.
 
-    def generate_decoration(
-        self,
-        env_vars: Dict[str, str],
-        hidden_vars: List[str],
-        group_prefixes: List[str],
-        border_char: str = '=',
-        align: str = 'left'
-    ) -> str:
-        """Generates the full multi-line decoration string."""
-        if not env_vars:
-            return ""
-            
-        content = self._format_variables(env_vars, hidden_vars, group_prefixes)
-        
-        if not content:
-            return ""
-            
-        lines = []
-        content_lines = content.split('\n')
-        
-        # Add top border
-        lines.append(border_char * self.terminal_width)
-        
-        # Add content lines
-        for line in content_lines:
-            lines.append(self._build_line(line, fill_char=' ', align=align))
-        
-        # Add bottom border
-        lines.append(border_char * self.terminal_width)
-        
-        self._current_decoration = "\n".join(lines)
-        return self._current_decoration
+        Returns:
+            Terminal height or default if not determinable
+        """
+        try:
+            size = os.get_terminal_size()
+            return size.lines
+        except OSError:
+            return int(os.environ.get('LINES', 24))
 
-    def get_decoration(self) -> Optional[str]:
-        """Returns the last generated decoration."""
-        return self._current_decoration
+    @staticmethod
+    def supports_color() -> bool:
+        """Check if terminal supports color output.
 
-    def print_decoration(self):
-        """Prints the current decoration to stdout."""
-        if self._current_decoration:
-            print(self._current_decoration)
+        Returns:
+            True if terminal supports color
+        """
+        # Check common indicators of color support
+        if sys.platform == 'win32':
+            # Windows 10+ supports ANSI escape sequences
+            try:
+                import ctypes
+                kernel32 = ctypes.windll.kernel32
+                return kernel32.GetConsoleMode(kernel32.GetStdHandle(-11)) & 0x0004
+            except:  # noqa: E722
+                return False
+        
+        # Unix-like systems
+        return (
+            os.environ.get('TERM') != 'dumb' and
+            sys.stdout.isatty()
+        )
+
+    @staticmethod
+    def is_interactive() -> bool:
+        """Check if running in interactive terminal.
+
+        Returns:
+            True if terminal is interactive
+        """
+        return sys.stdin.isatty() and sys.stdout.isatty()
