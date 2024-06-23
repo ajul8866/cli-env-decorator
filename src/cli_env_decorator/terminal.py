@@ -1,69 +1,105 @@
-"""Terminal utilities for CLI environment decorator."""
-
+"""Terminal utilities for size and cursor management."""
 import os
-import sys
-from typing import Optional
+import shutil
+from typing import Tuple
 
 
-class TerminalInfo:
-    """Provides information about the current terminal."""
+class Terminal:
+    """Utility class for terminal operations."""
+
+    def __init__(self):
+        """Initialize terminal utilities."""
+        self._supports_ansi: Optional[bool] = None
 
     @staticmethod
-    def get_width() -> int:
-        """Get terminal width in characters.
+    def get_size() -> Tuple[int, int]:
+        """Get terminal size (width, height).
 
         Returns:
-            Terminal width or default if not determinable
+            Tuple of (width, height)
         """
         try:
-            # Try to get terminal size from os module
-            size = os.get_terminal_size()
-            return size.columns
-        except OSError:
-            # Fallback to environment variable or default
-            return int(os.environ.get('COLUMNS', 80))
+            # Try to get size from shutil
+            size = shutil.get_terminal_size()
+            return (size.columns, size.lines)
+        except (AttributeError, OSError):
+            # Fallback to environment variables or defaults
+            try:
+                width = int(os.environ.get("COLUMNS", "80"))
+                height = int(os.environ.get("LINES", "24"))
+                return (width, height)
+            except (ValueError, TypeError):
+                return (80, 24)
 
-    @staticmethod
-    def get_height() -> int:
+    def get_width(self) -> int:
+        """Get terminal width in columns.
+
+        Returns:
+            Terminal width
+        """
+        return self.get_size()[0]
+
+    def get_height(self) -> int:
         """Get terminal height in lines.
 
         Returns:
-            Terminal height or default if not determinable
+            Terminal height
         """
-        try:
-            size = os.get_terminal_size()
-            return size.lines
-        except OSError:
-            return int(os.environ.get('LINES', 24))
+        return self.get_size()[1]
 
-    @staticmethod
-    def supports_color() -> bool:
-        """Check if terminal supports color output.
+    def supports_ansi(self) -> bool:
+        """Check if terminal supports ANSI escape codes.
 
         Returns:
-            True if terminal supports color
+            True if ANSI codes are supported
         """
-        # Check common indicators of color support
-        if sys.platform == 'win32':
-            # Windows 10+ supports ANSI escape sequences
+        if self._supports_ansi is not None:
+            return self._supports_ansi
+
+        # Check for common indicators of ANSI support
+        if os.environ.get("TERM") == "dumb":
+            self._supports_ansi = False
+            return False
+
+        if os.environ.get("COLORTERM"):
+            self._supports_ansi = True
+            return True
+
+        if os.name == "nt":
+            # Windows 10+ supports ANSI with some configuration
             try:
                 import ctypes
+                import sys
+
                 kernel32 = ctypes.windll.kernel32
-                return kernel32.GetConsoleMode(kernel32.GetStdHandle(-11)) & 0x0004
-            except:  # noqa: E722
-                return False
-        
-        # Unix-like systems
-        return (
-            os.environ.get('TERM') != 'dumb' and
-            sys.stdout.isatty()
-        )
+                # Enable virtual terminal processing
+                mode = ctypes.c_ulong()
+                handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+                kernel32.GetConsoleMode(handle, ctypes.byref(mode))
+                mode.value |= 0x0004
+                kernel32.SetConsoleMode(handle, mode)
+                self._supports_ansi = True
+            except Exception:
+                # Fallback check
+                self._supports_ansi = sys.stdout.isatty()
+        else:
+            # Unix-like systems typically support ANSI
+            self._supports_ansi = os.isatty(1)  # stdout
+
+        return self._supports_ansi
 
     @staticmethod
-    def is_interactive() -> bool:
-        """Check if running in interactive terminal.
+    def hide_cursor() -> None:
+        """Hide the terminal cursor using ANSI codes."""
+        print("\033[?25l", end="")
 
-        Returns:
-            True if terminal is interactive
-        """
-        return sys.stdin.isatty() and sys.stdout.isatty()
+    @staticmethod
+    def show_cursor() -> None:
+        """Show the terminal cursor using ANSI codes."""
+        print("\033[?25h", end="")
+
+    @staticmethod
+    def clear_screen() -> None:
+        """Clear the terminal screen."""
+        print("\033[2J", end="")
+        print("\033[H", end="")

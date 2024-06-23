@@ -1,100 +1,172 @@
-"""Environment variable renderer for terminal display."""
+"""Footer rendering for terminal decoration."""
+import os
+from typing import Dict, List, Optional
 
-from typing import Dict, List, Tuple
+from .terminal import Terminal
+from .environment import EnvironmentProvider
 
 
-class TerminalRenderer:
-    """Handles rendering of environment variables to the terminal."""
+class FooterRenderer:
+    """Renders environment information as a footer in the terminal."""
 
-    def __init__(self, width: int = 80):
-        """Initialize the renderer with terminal width.
+    def __init__(
+        self,
+        env_provider: EnvironmentProvider,
+        terminal: Optional[Terminal] = None,
+        position: str = "bottom",
+        style: str = "simple",
+    ):
+        """Initialize the footer renderer.
 
         Args:
-            width: Terminal width in characters
+            env_provider: Provider for environment variables
+            terminal: Terminal instance for size calculations
+            position: Where to render ('top' or 'bottom')
+            style: Footer style ('simple', 'boxed', 'dashed')
         """
-        self.width = width
+        self.env_provider = env_provider
+        self.terminal = terminal or Terminal()
+        self.position = position.lower()
+        self.style = style.lower()
+        self._cached_content: Optional[str] = None
 
-    def render_vars(self, env_vars: Dict[str, str], group: str = None) -> List[Tuple[str, str]]:
-        """Render environment variables for display.
-
-        Args:
-            env_vars: Dictionary of environment variables
-            group: Optional group filter for variables
+    def get_content(self) -> str:
+        """Generate the footer content based on environment variables.
 
         Returns:
-            List of tuples containing (key, display_value)
+            The formatted footer content
         """
-        rendered_vars = []
-        
-        if group:
-            # Filter variables by group prefix
-            prefix = f"{group}:"
-            for key, value in env_vars.items():
-                if key.startswith(prefix):
-                    clean_key = key[len(prefix):]
-                    masked_value = self._mask_sensitive_value(value)
-                    rendered_vars.append((clean_key, masked_value))
-        else:
-            # Render all variables
-            for key, value in env_vars.items():
-                masked_value = self._mask_sensitive_value(value)
-                rendered_vars.append((key, masked_value))
+        if self._cached_content is not None:
+            return self._cached_content
 
-        return rendered_vars
+        env_vars = self.env_provider.get_variables()
+        lines: List[str] = []
 
-    def _mask_sensitive_value(self, value: str) -> str:
-        """Mask sensitive environment values for display.
+        # Format each environment variable
+        for key, value in env_vars.items():
+            # Hide sensitive values
+            if self._is_sensitive(key):
+                value = "***"
+            lines.append(f"{key}: {value}")
 
-        Args:
-            value: The value to potentially mask
+        # Add styling based on configured style
+        if self.style == "boxed":
+            lines = self._apply_box_style(lines)
+        elif self.style == "dashed":
+            lines = self._apply_dashed_style(lines)
 
-        Returns:
-            Masked value if sensitive, original value otherwise
-        """
-        sensitive_keys = ['password', 'secret', 'key', 'token']
-        lower_value = value.lower()
-        
-        if any(sensitive in lower_value for sensitive in sensitive_keys):
-            # Show first and last characters, mask the middle
-            if len(value) <= 8:
-                return '*' * len(value)
-            return f"{value[:2]}{'*' * (len(value) - 4)}{value[-2:]}"
-        
-        return value
+        self._cached_content = "\n".join(lines)
+        return self._cached_content
 
-    def format_footer(self, vars_list: List[Tuple[str, str]]) -> str:
-        """Format variables into a footer string.
+    def render(self) -> None:
+        """Render the footer to the terminal."""
+        content = self.get_content()
+        terminal_height = self.terminal.get_height()
+        content_lines = content.count("\n") + 1
 
-        Args:
-            vars_list: List of (key, value) tuples to display
+        if self.position == "bottom":
+            # Move cursor to bottom and print
+            self._move_cursor_to_line(terminal_height - content_lines + 1)
+            print(content)
+        else:  # top
+            # Save cursor, move to top, print, restore
+            print("\033[s", end="")  # Save cursor
+            print("\033[H", end="")  # Move to top-left
+            print(content)
+            print("\033[u", end="")  # Restore cursor
 
-        Returns:
-            Formatted footer string
-        """
-        if not vars_list:
-            return ""
+    def clear(self) -> None:
+        """Clear the footer from the terminal."""
+        if not self._cached_content:
+            return
 
-        # Calculate padding for alignment
-        max_key_len = max(len(key) for key, _ in vars_list)
-        lines = []
-        current_line = ""
-        
-        for key, value in vars_list:
-            # Format the key-value pair
-            padded_key = key.ljust(max_key_len)
-            kv_pair = f"{padded_key}: {value}"
-            
-            # Check if it fits on current line
-            if not current_line:
-                current_line = kv_pair
-            elif len(current_line) + 3 + len(kv_pair) <= self.width:
-                current_line += f" | {kv_pair}"
-            else:
-                lines.append(current_line)
-                current_line = kv_pair
-        
-        if current_line:
-            lines.append(current_line)
+        content_lines = self._cached_content.count("\n") + 1
+        terminal_height = self.terminal.get_height()
 
-        # Join lines with newlines
-        return "\n".join(lines)
+        if self.position == "bottom":
+            self._move_cursor_to_line(terminal_height - content_lines + 1)
+            # Clear lines
+            for _ in range(content_lines):
+                print("\033[K", end="")  # Clear line
+                if _ < content_lines - 1:
+                    print("\033[1B", end="")  # Move down one line
+        else:  # top
+            print("\033[s", end="")  # Save cursor
+            print("\033[H", end="")  # Move to top-left
+            # Clear lines
+            for _ in range(content_lines):
+                print("\033[K", end="")  # Clear line
+                if _ < content_lines - 1:
+                    print("\n", end="")  # Move to next line
+            print("\033[u", end="")  # Restore cursor
+
+    def _move_cursor_to_line(self, line: int) -> None:
+        """Move cursor to specific line number."""
+        print(f"\033[{line};0H", end="")
+
+    def _is_sensitive(self, key: str) -> bool:
+        """Check if a variable key indicates sensitive information."""
+        sensitive_keywords = [
+            "password",
+            "secret",
+            "token",
+            "key",
+            "credential",
+            "auth",
+        ]
+        key_lower = key.lower()
+        return any(keyword in key_lower for keyword in sensitive_keywords)
+
+    def _apply_box_style(self, lines: List[str]) -> List[str]:
+        """Apply box-style formatting to the content."""
+        if not lines:
+            return lines
+
+        # Find the longest line
+        max_len = max(len(line) for line in lines)
+        padding = 2  # Space between content and borders
+        box_width = max_len + padding * 2
+
+        # Create top border
+        border_line = "+" + "-" * (box_width - 2) + "+"
+        box_lines = [border_line]
+
+        # Add content with borders
+        for line in lines:
+            # Pad content to center it
+            spaces = box_width - len(line) - 2
+            left_spaces = spaces // 2
+            right_spaces = spaces - left_spaces
+            box_line = f"|{' ' * left_spaces}{line}{' ' * right_spaces}|"
+            box_lines.append(box_line)
+
+        # Add bottom border
+        box_lines.append(border_line)
+        return box_lines
+
+    def _apply_dashed_style(self, lines: List[str]) -> List[str]:
+        """Apply dashed-line formatting to the content."""
+        if not lines:
+            return lines
+
+        # Find the longest line
+        max_len = max(len(line) for line in lines)
+
+        # Create dashed line
+        dash_line = "-" * max_len
+
+        # Combine dashes with content
+        result = [dash_line]
+        result.extend(lines)
+        result.append(dash_line)
+        return result
+
+    def invalidate_cache(self) -> None:
+        """Invalidate cached content to force regeneration."""
+        self._cached_content = None
+
+    def refresh(self) -> None:
+        """Clear and re-render the footer with current environment variables."""
+        self.clear()
+        self.invalidate_cache()
+        self.render()
