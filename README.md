@@ -4,4 +4,4 @@ A CLI tool to fetch and display environment secrets from a file into terminal de
 
 ## Updates
 
-Commit 10
+Commit 19: polish
