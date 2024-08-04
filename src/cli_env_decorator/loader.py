@@ -1,71 +1,58 @@
+"""Utilities for loading environment variables from various sources."""
+
 import os
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Optional
 
 
-class EnvLoader:
-    """Loads environment variables from a specified file."""
+def load_env_file(env_file: Optional[Path] = None) -> Dict[str, str]:
+    """Load environment variables from a .env file.
 
-    def __init__(self, source_file: str = ".env"):
-        """Initialize the loader with a source file.
-        
-        Args:
-            source_file: Path to the environment file (default: .env)
-        """
-        self.source_file = Path(source_file)
+    Args:
+        env_file: Path to the .env file. If None, looks for .env in current directory.
 
-    def load(self) -> Dict[str, Any]:
-        """Load variables from the source file.
-        
-        Returns:
-            Dictionary of environment variables
-            
-        Raises:
-            FileNotFoundError: If source file doesn't exist
-        """
-        if not self.source_file.exists():
-            raise FileNotFoundError(f"Environment file not found: {self.source_file}")
-            
-        env_vars = {}
-        with open(self.source_file, 'r', encoding='utf-8') as f:
+    Returns:
+        Dictionary of loaded environment variables.
+    """
+    env_vars = {}
+    
+    if env_file is None:
+        env_file = Path('.env')
+    
+    if not env_file.exists():
+        return env_vars
+    
+    try:
+        with open(env_file, 'r', encoding='utf-8') as f:
             for line in f:
                 line = line.strip()
-                # Skip comments and empty lines
+                # Skip empty lines and comments
                 if not line or line.startswith('#'):
                     continue
-                    
+                
                 # Parse key=value pairs
                 if '=' in line:
                     key, value = line.split('=', 1)
-                    key = key.strip()
-                    value = value.strip().strip('"\'')
-                    env_vars[key] = value
-                    
-        return env_vars
+                    env_vars[key.strip()] = value.strip()
+    except (IOError, OSError):
+        # If file can't be read, return empty dict
+        pass
+    
+    return env_vars
 
-    def get_nested_value(self, data: Dict[str, Any], key: str) -> str:
-        """Get nested value from environment variables, supporting .NET-style grouping.
-        
-        Args:
-            data: Dictionary of environment variables
-            key: Key to retrieve (supports dot notation like 'ConnectionStrings:DefaultConnection')
-            
-        Returns:
-            The value associated with the key
-            
-        Raises:
-            KeyError: If the key is not found
-        """
-        # Handle .NET-style grouping (e.g., 'ConnectionStrings:DefaultConnection')
-        if ':' in key:
-            prefix, suffix = key.split(':', 1)
-            # Look for variables with the prefix (e.g., 'ConnectionStrings__DefaultConnection')
-            full_key = f"{prefix}__{suffix}"
-            if full_key in data:
-                return data[full_key]
-        
-        # Fallback to direct key lookup
-        if key not in data:
-            raise KeyError(f"Environment variable '{key}' not found")
-            
-        return data[key]
+
+def get_environment_variables(env_file: Optional[Path] = None) -> Dict[str, str]:
+    """Get environment variables from both file and system.
+
+    Variables from the file will override system variables.
+
+    Args:
+        env_file: Path to the .env file.
+
+    Returns:
+        Combined dictionary of environment variables.
+    """
+    env_vars = dict(os.environ)
+    file_vars = load_env_file(env_file)
+    env_vars.update(file_vars)
+    return env_vars
