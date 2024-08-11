@@ -1,136 +1,178 @@
-"""Environment variable management and abstraction."""
+"""Environment configuration management module.
+
+This module provides functionality to manage environment configuration,
+including loading, validation, and updates for the CLI environment decorator.
+"""
 
 import os
+import stat
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Any
+from typing import Dict, Any, Optional, Union
 
-from .config import Config, DisplayRule
+from cli_env_decorator.config import ConfigManager
 
 
 class EnvironmentManager:
-    """Manages loading and filtering of environment variables."""
+    """Manages environment variables and configuration for the CLI decorator."""
 
-    def __init__(self, config: Config):
+    def __init__(self, config_manager: Optional[ConfigManager] = None):
         """Initialize the environment manager.
 
         Args:
-            config: The application configuration.
+            config_manager: Optional config manager instance.
+                          If None, creates a new instance.
         """
-        self._config = config
+        self.config_manager = config_manager or ConfigManager()
         self._env_vars: Dict[str, str] = {}
+        self._load_environment()
 
-    def load_variables(self, env_file: Optional[Path] = None) -> None:
-        """Load variables from file and current process environment.
+    def _load_environment(self) -> None:
+        """Load environment variables from various sources.
+
+        This method loads environment variables in the following order:
+        1. From .env file if it exists
+        2. From the current process environment
+        3. Any additional sources specified in configuration
+        """
+        # Load from .env file if it exists
+        env_file = Path('.env')
+        if env_file.exists():
+            self._load_from_file(env_file)
+
+        # Load from current environment (override file values)
+        self._env_vars.update(os.environ)
+
+    def _load_from_file(self, file_path: Path) -> None:
+        """Load environment variables from a file.
 
         Args:
-            env_file: Optional path to a .env file.
+            file_path: Path to the environment file.
         """
+        try:
+            with open(file_path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith('#') and '=' in line:
+                        key, value = line.split('=', 1)
+                        # Remove quotes if present
+                        value = value.strip('\'"')
+                        self._env_vars[key.strip()] = value
+        except (OSError, UnicodeDecodeError) as e:
+            print(f"Warning: Could not load {file_path}: {e}")
+
+    def get(self, key: str, default: Optional[Any] = None) -> Optional[str]:
+        """Get an environment variable value.
+
+        Args:
+            key: The environment variable key.
+            default: Default value if not found.
+
+        Returns:
+            The environment variable value or default.
+        """
+        return self._env_vars.get(key, default)
+
+    def set(self, key: str, value: str) -> None:
+        """Set an environment variable.
+
+        Args:
+            key: The environment variable key.
+            value: The value to set.
+        """
+        self._env_vars[key] = value
+        os.environ[key] = value
+
+    def update(self, env_dict: Dict[str, str]) -> None:
+        """Update multiple environment variables.
+
+        Args:
+            env_dict: Dictionary of environment variables to update.
+        """
+        for key, value in env_dict.items():
+            self.set(key, value)
+
+    def get_all(self) -> Dict[str, str]:
+        """Get all environment variables.
+
+        Returns:
+            Dictionary of all environment variables.
+        """
+        return self._env_vars.copy()
+
+    def save_to_file(self, file_path: Union[str, Path], mode: int = 0o600) -> None:
+        """Save current environment variables to a file.
+
+        Args:
+            file_path: Path to save the environment file.
+            mode: File permission mode (default: 0o600 - read/write for owner only).
+        """
+        file_path = Path(file_path)
+        try:
+            with open(file_path, 'w', encoding='utf-8') as f:
+                for key, value in sorted(self._env_vars.items()):
+                    # Quote values if they contain spaces or special characters
+                    if any(c in value for c in ' \t"\'$'): 
+                        value = f'"{value}"'
+                    f.write(f"{key}={value}\n")
+            
+            # Set file permissions
+            os.chmod(file_path, mode)
+        except OSError as e:
+            raise OSError(f"Failed to save environment file: {e}")
+
+    def validate_variables(self, required_vars: list) -> Dict[str, bool]:
+        """Validate that required environment variables are set.
+
+        Args:
+            required_vars: List of required environment variable keys.
+
+        Returns:
+            Dictionary mapping variable names to validation status.
+        """
+        validation_result = {}
+        for var in required_vars:
+            validation_result[var] = bool(self._env_vars.get(var))
+        return validation_result
+
+    def filter_variables(self, pattern: str) -> Dict[str, str]:
+        """Filter environment variables by pattern.
+
+        Args:
+            pattern: Pattern to match variable keys (supports * wildcard).
+
+        Returns:
+            Dictionary of matching environment variables.
+        """
+        import fnmatch
+        filtered = {}
+        for key, value in self._env_vars.items():
+            if fnmatch.fnmatch(key, pattern):
+                filtered[key] = value
+        return filtered
+
+    def get_grouped_variables(self, group_prefix: str) -> Dict[str, Dict[str, str]]:
+        """Get variables grouped by a prefix (e.g., for .NET configuration).
+
+        Args:
+            group_prefix: The prefix to group variables by (e.g., 'ConnectionStrings').
+
+        Returns:
+            Dictionary with groups as keys and variable dictionaries as values.
+        """
+        grouped = {}
+        separator = ':'
+        
+        for key, value in self._env_vars.items():
+            if separator in key:
+                parts = key.split(separator, 1)
+                if parts[0] == group_prefix:
+                    subgroup = parts[1]
+                    if group_prefix not in grouped:
+                        grouped[group_prefix] = {}
+                    grouped[group_prefix][subgroup] = value
+        return grouped
+
+    def reload(self) -> None:
+        """Reload environment variables from sources."""
         self._env_vars.clear()
-        self._env_vars.update(dict(os.environ))
-
-        if env_file and env_file.exists():
-            try:
-                with open(env_file, 'r', encoding='utf-8') as f:
-                    for line in f:
-                        line = line.strip()
-                        if line and not line.startswith('#') and '=' in line:
-                            key, value = line.split('=', 1)
-                            self._env_vars[key.strip()] = value.strip()
-            except (IOError, OSError) as e:
-                # Log or handle file read error silently for now
-                pass
-
-    def get_display_variables(self) -> Dict[str, str]:
-        """Get variables filtered and prepared for display."""
-        if not self._config.display_rules:
-            return {}
-
-        display_vars: Dict[str, str] = {}
-        all_keys = set(self._env_vars.keys())
-
-        # Collect keys from all rules
-        keys_to_show: Set[str] = set()
-        for rule in self._config.display_rules:
-            matched_keys = self._match_rule(rule, all_keys)
-            keys_to_show.update(matched_keys)
-
-        for key in sorted(list(keys_to_show)):
-            value = self._env_vars.get(key)
-            if value is not None:
-                display_vars[key] = value
-
-        return display_vars
-
-    def _match_rule(self, rule: DisplayRule, all_keys: Set[str]) -> Set[str]:
-        """Match a rule against available environment keys.
-
-        Args:
-            rule: The display rule to apply.
-            all_keys: A set of all available environment variable keys.
-
-        Returns:
-            A set of keys that match the rule.
-        """
-        matched_keys: Set[str] = set()
-        
-        for key in all_keys:
-            # .NET style matching (e.g., ConnectionStrings__DefaultConnection)
-            # Supports both ':' and '__' separators in rules
-            # But only checks for '__' in actual env var keys
-            rule_key = rule.key.replace(':', '__')
-            if '*' in rule_key:
-                prefix = rule_key.split('*')[0]
-                if key.startswith(prefix):
-                    matched_keys.add(key)
-            elif key == rule_key:
-                matched_keys.add(key)
-        
-        return matched_keys
-
-    def _is_included(self, key: str) -> bool:
-        """Check if a key should be included based on include patterns.
-
-        Args:
-            key: The environment variable key.
-
-        Returns:
-            True if the key should be included, False otherwise.
-        """
-        # If no include patterns, include everything not excluded
-        if not self._config.include_keys:
-            return not self._is_excluded(key)
-        
-        # Check against include patterns
-        for pattern in self._config.include_keys:
-            if self._match_pattern(key, pattern):
-                return not self._is_excluded(key)
-        return False
-
-    def _is_excluded(self, key: str) -> bool:
-        """Check if a key should be excluded based on exclude patterns.
-
-        Args:
-            key: The environment variable key.
-
-        Returns:
-            True if the key should be excluded, False otherwise.
-        """
-        for pattern in self._config.exclude_keys:
-            if self._match_pattern(key, pattern):
-                return True
-        return False
-
-    def _match_pattern(self, key: str, pattern: str) -> bool:
-        """Check if a key matches a pattern.
-
-        Args:
-            key: The environment variable key.
-            pattern: The pattern to match against.
-
-        Returns:
-            True if the key matches the pattern, False otherwise.
-        """
-        if '*' in pattern:
-            prefix = pattern.split('*')[0]
-            return key.startswith(prefix)
-        return key == pattern
+        self._load_environment()
