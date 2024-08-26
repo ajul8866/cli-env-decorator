@@ -1,18 +1,17 @@
-"""Default configuration values and constants."""
+"""Default configuration values for the CLI Environment Decorator."""
 
-from typing import Dict, Any
-
-DEFAULT_CONFIG: Dict[str, Any] = {
-    "display": {
-        "keys": ["*"],
-        "exclude_keys": [],
-        "format": "{key}={value}"
-    },
+DEFAULT_DECORATOR_CONFIG: dict = {
     "env_file": ".env",
-    "style": {
-        "position": "bottom",
-        "color": "dim"
-    }
+    "variables": {
+        "include": [],  # List of keys to display. Empty means all.
+        "format": {},  # Custom format strings for keys, e.g., {"API_KEY": "Key: [value]"}
+        "grouping": False,  # Enables parsing of grouped keys like 'ConnectionStrings:Default'
+    },
+    "display": {
+        "style": "footer",  # Could be 'footer' or 'header'
+        "prefix": "[ENV] ",
+        "separator": " | ",
+        "color": "green",
+        "align": "left",
+    },
 }
-
-DEFAULT_ENV_FILE = ".env"
