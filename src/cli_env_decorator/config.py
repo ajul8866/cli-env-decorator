@@ -1,162 +1,118 @@
-import os
+"""Configuration management module."""
+
 import json
-import yaml
-from typing import Any, Dict, List, Optional, Tuple
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Union
 
-from .defaults import DEFAULT_DECORATOR_CONFIG
-
-
-class ConfigFileError(Exception):
-    """Base exception for config file related errors."""
-
-
-class ConfigFileNotFoundError(ConfigFileError, FileNotFoundError):
-    """Raised when the specified config file is not found."""
+from .defaults import DEFAULT_CONFIG
+from .loader import FileLoader
+from .renderer import StringRenderer
 
 
-class ConfigFileParseError(ConfigFileError):
-    """Raised when a config file cannot be parsed."""
+class ConfigManager:
+    """Manages configuration for the CLI environment decorator."""
 
-
-class Config:
-    """
-    Manages configuration for the CLI environment decorator.
-    Handles loading from files and merging with defaults.
-    """
-
-    def __init__(self, config_path: Optional[str] = None):
-        """
-        Initializes the configuration.
+    def __init__(self, config_file: Optional[Union[str, Path]] = None):
+        """Initialize the configuration manager.
 
         Args:
-            config_path: Optional path to a configuration file.
+            config_file: Path to the configuration file.
         """
-        self._config_path = config_path
-        self._data = self._load_config()
+        self.config_file = Path(config_file) if config_file else None
+        self._loader = FileLoader()
+        self._renderer = StringRenderer()
+        self._config: Dict[str, Any] = DEFAULT_CONFIG.copy()
 
-    @property
-    def data(self) -> Dict[str, Any]:
-        """The full configuration data dictionary."""
-        return self._data
+    def load_config(self, file_path: Optional[Union[str, Path]] = None) -> None:
+        """Load configuration from a file.
 
-    def _load_config(self) -> Dict[str, Any]:
+        Args:
+            file_path: Path to the configuration file. If None, uses the instance's config_file.
         """
-        Loads configuration from the specified file, if it exists.
-        Returns a merged configuration (user config + defaults).
-        """
-        user_config = {}
-        if self._config_path:
-            try:
-                user_config = self._load_from_file(self._config_path)
-            except ConfigFileNotFoundError:
-                # If the user explicitly provides a path and it doesn't exist,
-                # we should raise an error so they are aware.
-                # If it's an auto-discovered path, we can silently fail.
-                # For now, we assume all paths are explicit.
-                raise
-            except ConfigFileParseError:
-                # Re-raise parsing errors as they indicate a problem with the file.
-                raise
-
-        return self._merge_configs(DEFAULT_DECORATOR_CONFIG, user_config)
-
-    def _load_from_file(self, path: str) -> Dict[str, Any]:
-        """
-        Loads configuration data from a file path.
-        Supports JSON and YAML formats.
-        """
-        config_path = Path(path)
-
-        if not config_path.exists():
-            raise ConfigFileNotFoundError(f"Configuration file not found: {path}")
-        
-        if not config_path.is_file():
-            raise ConfigFileError(f"Configuration path is not a file: {path}")
+        path = Path(file_path) if file_path else self.config_file
+        if not path or not path.exists():
+            return
 
         try:
-            with open(config_path, 'r', encoding='utf-8') as f:
-                if config_path.suffix.lower() in ['.yaml', '.yml']:
-                    return yaml.safe_load(f) or {}
-                elif config_path.suffix.lower() == '.json':
-                    return json.load(f)
-                else:
-                    raise ConfigFileParseError(
-                        f"Unsupported file format: {config_path.suffix}. "
-                        "Supported formats are .json, .yaml, .yml"
-                    )
-        except yaml.YAMLError as e:
-            raise ConfigFileParseError(f"Error parsing YAML file '{path}': {e}")
-        except json.JSONDecodeError as e:
-            raise ConfigFileParseError(f"Error parsing JSON file '{path}': {e}")
+            loaded_config = self._loader.load_json_file(path)
+            self._config.update(loaded_config)
         except Exception as e:
-            # Catch other potential I/O errors
-            raise ConfigFileError(f"Could not read configuration file '{path}': {e}")
+            raise ValueError(f"Failed to load configuration file '{path}': {e}")
 
-    def _merge_configs(
-        self, base: Dict[str, Any], override: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        """
-        Recursively merges two dictionaries.
-        Values from `override` take precedence over values from `base`.
-        """
-        result = base.copy()
-        for key, value in override.items():
-            if (
-                key in result
-                and isinstance(result[key], dict)
-                and isinstance(value, dict)
-            ):
-                result[key] = self._merge_configs(result[key], value)
-            else:
-                result[key] = value
-        return result
+    def get(self, key: str, default: Optional[Any] = None) -> Any:
+        """Get a configuration value.
 
-    def get(self, key: str, default: Any = None) -> Any:
-        """Returns a configuration value by key, with an optional default."""
+        Args:
+            key: The configuration key (supports dot notation).
+            default: Default value if the key is not found.
+
+        Returns:
+            The configuration value or default.
+        """
         keys = key.split('.')
-        value = self._data
-        try:
-            for k in keys:
+        value = self._config
+
+        for k in keys:
+            if isinstance(value, dict) and k in value:
                 value = value[k]
-            return value
-        except (KeyError, TypeError):
-            return default
+            else:
+                return default
 
-    def get_variable_config(self) -> Dict[str, Any]:
-        """Returns the variable configuration section from the config."""
-        return self.get('variables', {})
+        return value
 
-    def get_display_config(self) -> Dict[str, Any]:
-        """Returns the display configuration section from the config."""
-        return self.get('display', {})
+    def set(self, key: str, value: Any) -> None:
+        """Set a configuration value.
 
-    def get_env_file_path(self) -> Optional[str]:
-        """Returns the path to the environment file from the config."""
-        return self.get('env_file')
+        Args:
+            key: The configuration key (supports dot notation).
+            value: The value to set.
+        """
+        keys = key.split('.')
+        config = self._config
 
-    def get_enabled_variable_keys(self) -> List[str]:
-        """Returns the list of keys for variables that should be displayed."""
-        var_config = self.get_variable_config()
-        # 'include' can be a list or a dict with boolean values
-        include_setting = var_config.get('include', [])
-        if isinstance(include_setting, dict):
-            return [key for key, is_enabled in include_setting.items() if is_enabled]
-        if isinstance(include_setting, list):
-            return include_setting
-        return []
+        for k in keys[:-1]:
+            if k not in config:
+                config[k] = {}
+            config = config[k]
 
-    def get_variable_format_string(self, key: str) -> str:
-        """Returns the format string for a specific variable key."""
-        var_config = self.get_variable_config()
-        formats = var_config.get('format', {})
-        return formats.get(key, "[key]: [value]") # Default format
-    
-    def get_all_variable_format_strings(self) -> Dict[str, str]:
-        """Returns a dictionary of all custom format strings for variables."""
-        var_config = self.get_variable_config()
-        return var_config.get('format', {})
+        config[keys[-1]] = value
 
-    def is_grouping_enabled(self) -> bool:
-        """Checks if variable grouping (e.g., for .NET) is enabled."""
-        return self.get('variables.grouping', False)
+    def get_display_keys(self) -> List[str]:
+        """Get the list of keys to display.
+
+        Returns:
+            List of environment variable keys to display.
+        """
+        return self.get('display_keys', [])
+
+    def get_format_template(self) -> str:
+        """Get the format template for display.
+
+        Returns:
+            The format template string.
+        """
+        return self.get('format_template', '{key}={value}')
+
+    def get_separator(self) -> str:
+        """Get the separator for multiple variables.
+
+        Returns:
+            The separator string.
+        """
+        return self.get('separator', ' | ')
+
+    def save(self, file_path: Optional[Union[str, Path]] = None) -> None:
+        """Save the current configuration to a file.
+
+        Args:
+            file_path: Path to save the configuration. If None, uses the instance's config_file.
+        """
+        path = Path(file_path) if file_path else self.config_file
+        if not path:
+            raise ValueError("No config file specified")
+
+        try:
+            with open(path, 'w') as f:
+                json.dump(self._config, f, indent=2)
+        except Exception as e:
+            raise ValueError(f"Failed to save configuration to '{path}': {e}")
