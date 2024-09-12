@@ -1,58 +1,73 @@
-"""Utilities for loading environment variables from various sources."""
+"""Environment variable loader functionality."""
 
 import os
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Union
+
+from .config import DecoratorConfig, ConfigLoader, ConfigError
+from .defaults import DEFAULT_SOURCE_FILE
+from .environment import EnvironmentLoader
+from .exceptions import FileError
 
 
-def load_env_file(env_file: Optional[Path] = None) -> Dict[str, str]:
-    """Load environment variables from a .env file.
+class EnvLoader:
+    """Handles loading environment variables from various sources."""
 
-    Args:
-        env_file: Path to the .env file. If None, looks for .env in current directory.
+    def __init__(self, config: Optional[DecoratorConfig] = None) -> None:
+        self.config = config or ConfigLoader.load()
+        self._env_loader = EnvironmentLoader(self.config.environment.source)
+        self._cache: Optional[Dict[str, str]] = None
 
-    Returns:
-        Dictionary of loaded environment variables.
-    """
-    env_vars = {}
-    
-    if env_file is None:
-        env_file = Path('.env')
-    
-    if not env_file.exists():
-        return env_vars
-    
-    try:
-        with open(env_file, 'r', encoding='utf-8') as f:
-            for line in f:
-                line = line.strip()
-                # Skip empty lines and comments
-                if not line or line.startswith('#'):
-                    continue
-                
-                # Parse key=value pairs
-                if '=' in line:
-                    key, value = line.split('=', 1)
-                    env_vars[key.strip()] = value.strip()
-    except (IOError, OSError):
-        # If file can't be read, return empty dict
-        pass
-    
-    return env_vars
+    def reload(self) -> None:
+        """Reloads environment variables from the source."""
+        self._cache = None
 
+    def load_env_vars(self) -> Dict[str, str]:
+        """Loads and caches environment variables from the configured source."""
+        if self._cache is not None:
+            return self._cache
 
-def get_environment_variables(env_file: Optional[Path] = None) -> Dict[str, str]:
-    """Get environment variables from both file and system.
+        try:
+            source_file = self.config.environment.source
+            if not source_file.exists():
+                raise FileError(
+                    f"Source file not found: {source_file}",
+                    details={"path": str(source_file)}
+                )
 
-    Variables from the file will override system variables.
+            loaded_vars = self._env_loader.load()
+            self._cache = loaded_vars
+            return self._cache
 
-    Args:
-        env_file: Path to the .env file.
+        except ConfigError as e:
+            raise FileError(
+                f"Failed to load environment variables: {e.message}",
+                details=e.details
+            ) from e
+        except OSError as e:
+            raise FileError(
+                f"File system error accessing source file: {e.strerror}",
+                details={"path": str(self.config.environment.source), "error": str(e)}
+            ) from e
 
-    Returns:
-        Combined dictionary of environment variables.
-    """
-    env_vars = dict(os.environ)
-    file_vars = load_env_file(env_file)
-    env_vars.update(file_vars)
-    return env_vars
+    def get_display_vars(self) -> Dict[str, str]:
+        """Filters and prepares variables for display based on configuration."""
+        all_vars = self.load_env_vars()
+        display_vars = {}
+
+        for key_pattern in self.config.display.keys:
+            if ":" in key_pattern:
+                # Handle .NET-style grouping
+                group, subkey = key_pattern.split(":", 1)
+                for var_key, var_value in all_vars.items():
+                    if var_key.startswith(group + "__"):
+                        actual_subkey = var_key[len(group) + 2:]
+                        if actual_subkey == subkey:
+                            display_vars[key_pattern] = var_value
+                            break
+            else:
+                # Handle simple key matching
+                if key_pattern in all_vars:
+                    display_vars[key_pattern] = all_vars[key_pattern]
+
+        return display_vars

@@ -1,105 +1,97 @@
-"""Terminal utilities for size and cursor management."""
-import os
-import shutil
-from typing import Tuple
+"""Terminal decoration and management functionality."""
+
+import sys
+from typing import Dict, Optional
+
+from .config import DecoratorConfig, ConfigLoader
+from .defaults import DEFAULT_COLOR_SCHEME
+from .exceptions import RenderingError
+from .renderer import Renderer
 
 
-class Terminal:
-    """Utility class for terminal operations."""
+class TerminalDecorator:
+    """Manages terminal decoration with environment variables."""
 
-    def __init__(self):
-        """Initialize terminal utilities."""
-        self._supports_ansi: Optional[bool] = None
+    def __init__(self, config: Optional[DecoratorConfig] = None) -> None:
+        self.config = config or ConfigLoader.load()
+        self._renderer = Renderer(self.config)
+        self._active = False
 
-    @staticmethod
-    def get_size() -> Tuple[int, int]:
-        """Get terminal size (width, height).
+    def start(self) -> None:
+        """Starts the terminal decoration."""
+        if self._active:
+            return
 
-        Returns:
-            Tuple of (width, height)
-        """
         try:
-            # Try to get size from shutil
-            size = shutil.get_terminal_size()
-            return (size.columns, size.lines)
-        except (AttributeError, OSError):
-            # Fallback to environment variables or defaults
-            try:
-                width = int(os.environ.get("COLUMNS", "80"))
-                height = int(os.environ.get("LINES", "24"))
-                return (width, height)
-            except (ValueError, TypeError):
-                return (80, 24)
+            # Validate terminal capabilities
+            if not self._check_terminal_compatibility():
+                raise RenderingError(
+                    "Terminal is not compatible with decoration features"
+                )
 
-    def get_width(self) -> int:
-        """Get terminal width in columns.
+            self._active = True
+            self._apply_decoration()
+        except Exception as e:
+            raise RenderingError(
+                f"Failed to start terminal decoration: {str(e)}"
+            ) from e
 
-        Returns:
-            Terminal width
-        """
-        return self.get_size()[0]
+    def stop(self) -> None:
+        """Stops the terminal decoration and cleans up."""
+        if not self._active:
+            return
+        self._cleanup_decoration()
+        self._active = False
 
-    def get_height(self) -> int:
-        """Get terminal height in lines.
+    def refresh(self) -> None:
+        """Refreshes the decoration with current environment values."""
+        if not self._active:
+            return
+        try:
+            self._apply_decoration()
+        except Exception as e:
+            raise RenderingError(
+                f"Failed to refresh terminal decoration: {str(e)}"
+            ) from e
 
-        Returns:
-            Terminal height
-        """
-        return self.get_size()[1]
-
-    def supports_ansi(self) -> bool:
-        """Check if terminal supports ANSI escape codes.
-
-        Returns:
-            True if ANSI codes are supported
-        """
-        if self._supports_ansi is not None:
-            return self._supports_ansi
-
-        # Check for common indicators of ANSI support
-        if os.environ.get("TERM") == "dumb":
-            self._supports_ansi = False
+    def _check_terminal_compatibility(self) -> bool:
+        """Check if the current terminal supports decoration."""
+        # Check if we're in a TTY
+        if not sys.stdout.isatty():
             return False
 
-        if os.environ.get("COLORTERM"):
-            self._supports_ansi = True
-            return True
+        # Basic checks for terminal type
+        term = sys.environ.get('TERM', '')
+        if term in ['dumb', 'unknown']:
+            return False
 
-        if os.name == "nt":
-            # Windows 10+ supports ANSI with some configuration
-            try:
-                import ctypes
-                import sys
+        return True
 
-                kernel32 = ctypes.windll.kernel32
-                # Enable virtual terminal processing
-                mode = ctypes.c_ulong()
-                handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
-                kernel32.GetConsoleMode(handle, ctypes.byref(mode))
-                mode.value |= 0x0004
-                kernel32.SetConsoleMode(handle, mode)
-                self._supports_ansi = True
-            except Exception:
-                # Fallback check
-                self._supports_ansi = sys.stdout.isatty()
-        else:
-            # Unix-like systems typically support ANSI
-            self._supports_ansi = os.isatty(1)  # stdout
+    def _apply_decoration(self) -> None:
+        """Applies the current decoration configuration."""
+        try:
+            decoration = self._renderer.render()
+            sys.stdout.write(decoration)
+            sys.stdout.flush()
+        except Exception as e:
+            raise RenderingError(
+                f"Failed to apply decoration: {str(e)}"
+            ) from e
 
-        return self._supports_ansi
+    def _cleanup_decoration(self) -> None:
+        """Cleans up any applied decoration."""
+        try:
+            # Clear any existing decoration
+            sys.stdout.write('\033[0m')  # Reset formatting
+            sys.stdout.flush()
+        except Exception as e:
+            raise RenderingError(
+                f"Failed to cleanup decoration: {str(e)}"
+            ) from e
 
-    @staticmethod
-    def hide_cursor() -> None:
-        """Hide the terminal cursor using ANSI codes."""
-        print("\033[?25l", end="")
+    def __enter__(self):
+        self.start()
+        return self
 
-    @staticmethod
-    def show_cursor() -> None:
-        """Show the terminal cursor using ANSI codes."""
-        print("\033[?25h", end="")
-
-    @staticmethod
-    def clear_screen() -> None:
-        """Clear the terminal screen."""
-        print("\033[2J", end="")
-        print("\033[H", end="")
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.stop()
