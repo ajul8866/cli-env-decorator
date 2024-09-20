@@ -1,97 +1,82 @@
-"""Terminal decoration and management functionality."""
-
 import sys
-from typing import Dict, Optional
+import shutil
+from typing import List, Optional
 
-from .config import DecoratorConfig, ConfigLoader
-from .defaults import DEFAULT_COLOR_SCHEME
-from .exceptions import RenderingError
-from .renderer import Renderer
+from cli_env_decorator.renderer import DisplaySegment
 
 
-class TerminalDecorator:
-    """Manages terminal decoration with environment variables."""
+class TerminalInterface:
+    """Handles all direct terminal interactions and display logic."""
 
-    def __init__(self, config: Optional[DecoratorConfig] = None) -> None:
-        self.config = config or ConfigLoader.load()
-        self._renderer = Renderer(self.config)
-        self._active = False
+    def __init__(self, stream=None):
+        self.stream = stream or sys.stderr
+        self._term_width = None
 
-    def start(self) -> None:
-        """Starts the terminal decoration."""
-        if self._active:
-            return
-
+    @property
+    def width(self) -> int:
+        """Get the effective terminal width for rendering."""
+        if self._term_width:
+            return self._term_width
+        
         try:
-            # Validate terminal capabilities
-            if not self._check_terminal_compatibility():
-                raise RenderingError(
-                    "Terminal is not compatible with decoration features"
-                )
+            size = shutil.get_terminal_size()
+            # Fallback if size cannot be determined (e.g., redirected output)
+            return size.columns if size.columns > 0 else 80
+        except (OSError, AttributeError):
+            return 80  # Conservative default
 
-            self._active = True
-            self._apply_decoration()
-        except Exception as e:
-            raise RenderingError(
-                f"Failed to start terminal decoration: {str(e)}"
-            ) from e
+    def set_width(self, width: int):
+        """Override the detected terminal width, for testing or forced layout."""
+        if width <= 0:
+            raise ValueError("Terminal width must be positive")
+        self._term_width = width
 
-    def stop(self) -> None:
-        """Stops the terminal decoration and cleans up."""
-        if not self._active:
-            return
-        self._cleanup_decoration()
-        self._active = False
+    def reset_width(self):
+        """Reset to auto-detected terminal width."""
+        self._term_width = None
 
-    def refresh(self) -> None:
-        """Refreshes the decoration with current environment values."""
-        if not self._active:
-            return
+    def print_line(self, text: str, end: str = '\n'):
+        """Print a line of text to the configured stream."""
+        if not isinstance(text, str):
+            raise TypeError("Text to print must be a string")
+        
         try:
-            self._apply_decoration()
-        except Exception as e:
-            raise RenderingError(
-                f"Failed to refresh terminal decoration: {str(e)}"
-            ) from e
+            print(text, file=self.stream, end=end)
+        except (AttributeError, OSError) as e:
+            # Fallback to stdout if stderr fails or is invalid
+            print(text, file=sys.__stderr__, end=end)
 
-    def _check_terminal_compatibility(self) -> bool:
-        """Check if the current terminal supports decoration."""
-        # Check if we're in a TTY
-        if not sys.stdout.isatty():
-            return False
+    def render_segments(self, segments: List[DisplaySegment]) -> str:
+        """Render a list of DisplaySegments into a single line string."""
+        if not segments:
+            return ''
+        
+        total_content_width = sum(seg.width for seg in segments)
+        
+        # Calculate total needed width (including spacing)
+        spacing = 2  # Two spaces between segments
+        total_needed_width = total_content_width + (spacing * (len(segments) - 1))
+        
+        # Build the output string
+        output_parts = []
+        for i, seg in enumerate(segments):
+            output_parts.append(seg.content)
+            if i < len(segments) - 1:
+                output_parts.append(' ' * spacing)
+        
+        rendered_line = ''.join(output_parts)
+        
+        # Truncate if line is too long
+        if len(rendered_line) > self.width:
+            # Keep as much of the beginning as possible, add '...'
+            trunc_marker = '...'
+            max_len = self.width - len(trunc_marker)
+            rendered_line = rendered_line[:max_len] + trunc_marker
+            
+        return rendered_line
 
-        # Basic checks for terminal type
-        term = sys.environ.get('TERM', '')
-        if term in ['dumb', 'unknown']:
-            return False
-
-        return True
-
-    def _apply_decoration(self) -> None:
-        """Applies the current decoration configuration."""
-        try:
-            decoration = self._renderer.render()
-            sys.stdout.write(decoration)
-            sys.stdout.flush()
-        except Exception as e:
-            raise RenderingError(
-                f"Failed to apply decoration: {str(e)}"
-            ) from e
-
-    def _cleanup_decoration(self) -> None:
-        """Cleans up any applied decoration."""
-        try:
-            # Clear any existing decoration
-            sys.stdout.write('\033[0m')  # Reset formatting
-            sys.stdout.flush()
-        except Exception as e:
-            raise RenderingError(
-                f"Failed to cleanup decoration: {str(e)}"
-            ) from e
-
-    def __enter__(self):
-        self.start()
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.stop()
+    def display(self, segments: List[DisplaySegment], prefix: str = ''):
+        """Display the given segments on the terminal."""
+        rendered_line = self.render_segments(segments)
+        if rendered_line:
+            self.print_line(prefix + rendered_line, end='\n')

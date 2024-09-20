@@ -1,71 +1,60 @@
-"""Terminal decorator for displaying environment variables."""
+from typing import List, Optional, Dict, Any
 
-import os
-import sys
-from typing import Dict, List, Optional
-
-from .config import Config
-from .environment import EnvironmentManager
-from .renderer import TerminalRenderer
+from cli_env_decorator.config import DecoratorConfig, DisplayItem
+from cli_env_decorator.environment import EnvironmentProvider
+from cli_env_decorator.renderer import Renderer, DisplaySegment
+from cli_env_decorator.terminal import TerminalInterface
+from cli_env_decorator.exceptions import ConfigurationError
 
 
 class EnvironmentDecorator:
-    """Decorates terminal output with environment variable information."""
+    """Coordinates decoration of the terminal with environment information."""
 
-    def __init__(self, config_path: Optional[str] = None):
-        """Initialize the decorator with optional config path.
+    def __init__(self, config: DecoratorConfig, env_provider: EnvironmentProvider,
+                 terminal: Optional[TerminalInterface] = None):
+        self.config = config
+        self.env_provider = env_provider
+        self.terminal = terminal or TerminalInterface()
+        self.renderer = Renderer()
 
-        Args:
-            config_path: Path to configuration file
-        """
-        self.config = Config(config_path)
-        self.env_manager = EnvironmentManager(self.config.env_file)
-        self.renderer = TerminalRenderer()
-        self._displayed_vars: List[str] = []
+    def _prepare_data(self) -> Dict[str, str]:
+        """Prepare and validate data for rendering."""
+        if not self.config.items:
+            raise ConfigurationError("No display items configured")
 
-    def load_environment(self, env_file: Optional[str] = None) -> Dict[str, str]:
-        """Load environment variables from file.
-
-        Args:
-            env_file: Optional path to environment file
-
-        Returns:
-            Dictionary of loaded environment variables
-        """
-        if env_file:
-            self.env_manager = EnvironmentManager(env_file)
+        # Fetch all required values from the environment
+        prepared_data = {}
+        for item in self.config.items:
+            try:
+                value = self.env_provider.get(item.key)
+                if value is None:
+                    raise ConfigurationError(f"Environment variable '{item.key}' not found or is null")
+                prepared_data[item.display_key or item.key] = value
+            except Exception as e:
+                raise ConfigurationError(f"Failed to fetch value for key '{item.key}': {e}")
         
-        return self.env_manager.load()
+        return prepared_data
 
-    def display_variables(self, vars_to_display: Optional[List[str]] = None) -> None:
-        """Display selected environment variables in terminal footer.
+    def _render(self, data: Dict[str, str]) -> List[DisplaySegment]:
+        """Render the data into display segments."""
+        try:
+            # Use the configured format string if available
+            if self.config.format_string:
+                return self.renderer.render_from_template(self.config.format_string, data)
+            # Otherwise, render the configured items
+            return self.renderer.render_items(self.config.items, data)
+        except Exception as e:
+            raise ConfigurationError(f"Failed to render display: {e}")
 
-        Args:
-            vars_to_display: List of variable names to display
-        """
-        env_vars = self.env_manager.get_all()
-        
-        # Filter variables if specified
-        if vars_to_display:
-            env_vars = {k: v for k, v in env_vars.items() if k in vars_to_display}
-        elif self.config.display_vars:
-            env_vars = {k: v for k, v in env_vars.items() if k in self.config.display_vars}
-        
-        # Render and display
-        rendered = self.renderer.render_vars(env_vars, self.config.group)
-        footer = self.renderer.format_footer(rendered)
-        
-        if footer:
-            print("\n" + footer, file=sys.stderr)
-            self._displayed_vars = [k for k, _ in rendered]
-
-    @property
-    def displayed_variables(self) -> List[str]:
-        """Get list of variables currently displayed."""
-        return self._displayed_vars.copy()
-
-    def clear_display(self) -> None:
-        """Clear the displayed variables."""
-        if self._displayed_vars:
-            print("\033[F\033[K" * len(self._displayed_vars), end="", file=sys.stderr)
-            self._displayed_vars.clear()
+    def display(self) -> None:
+        """Fetch, render, and display the environment decoration."""
+        try:
+            data = self._prepare_data()
+            segments = self._render(data)
+            self.terminal.display(segments, prefix=self.config.prefix)
+        except ConfigurationError as e:
+            # Config errors are user errors, print to stderr without decoration
+            print(f"cli-env-decorator error: {e}", file=self.terminal.stream)
+        except Exception as e:
+            # Unexpected errors
+            print(f"cli-env-decorator: An unexpected error occurred: {e}", file=self.terminal.stream)
