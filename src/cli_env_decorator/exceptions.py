@@ -1,29 +1,36 @@
-"""Custom exceptions for the cli-env-decorator package."""
-
-from typing import Any, Dict, Optional
+"""Custom exceptions for the CLI Env Decorator package."""
 
 
-cli_env_decorator
-
-class CliEnvDecoratorError(Exception):
-    """Base exception class for all cli-env-decorator errors."""
-
-    def __init__(self, message: str, details: Optional[Dict[str, Any]] = None) -> None:
-        super().__init__(message)
-        self.message = message
-        self.details = details or {}
-
-
-class ConfigurationError(CliEnvDecoratorError):
-    """Raised when there is an error in configuration."""
+class CLIEnvDecoratorError(Exception):
+    """Base exception for all CLI Env Decorator errors."""
     pass
 
 
-class FileError(CliEnvDecoratorError):
-    """Raised when there is an error accessing or parsing a file."""
+class ConfigurationError(CLIEnvDecoratorError):
+    """Raised when there's an error in configuration."""
     pass
 
 
-class RenderingError(CliEnvDecoratorError):
-    """Raised when there is an error during terminal rendering."""
+class EnvironmentLoadError(CLIEnvDecoratorError):
+    """Raised when loading environment variables fails."""
+    pass
+
+
+class RenderError(CLIEnvDecoratorError):
+    """Raised when rendering the display fails."""
+    pass
+
+
+class InteractiveModeError(CLIEnvDecoratorError):
+    """Raised when interactive mode operations fail."""
+    pass
+
+
+class FileAccessError(CLIEnvDecoratorError):
+    """Raised when file access operations fail."""
+    pass
+
+
+class TerminalError(CLIEnvDecoratorError):
+    """Raised when terminal operations fail."""
     pass

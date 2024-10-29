@@ -1,99 +1,157 @@
-"""
-Command-line interface for the cli-env-decorator tool.
-"""
-
-from __future__ import annotations
+"""Command-line interface for the CLI Env Decorator."""
 
 import argparse
-import os
-import shlex
-import subprocess
 import sys
-from typing import List, Optional
+from pathlib import Path
+from typing import Optional
 
-from .config import Config
-from .decorator import Decorator, _handle_decorator_exception
+from rich.console import Console
+
+from .config import DecoratorConfig, ConfigManager
+from .environment import EnvLoader
+from .renderer import Renderer
+from .interactive import InteractiveSelector
+from .exceptions import ConfigurationError, EnvironmentLoadError
 
 
-def _run_command(command: List[str]) -> int:
-    """
-    Execute a given command and return its exit code.
-
+def parse_args(args: Optional[list] = None) -> argparse.Namespace:
+    """Parse command-line arguments.
+    
     Args:
-        command: The command and its arguments as a list of strings.
-
+        args: List of arguments to parse (defaults to sys.argv[1:])
+        
     Returns:
-        The exit code of the process.
-    """
-    try:
-        # Use os.execvp to replace the current process with the new one.
-        # This ensures the decorator is cleaned up correctly on exit.
-        os.execvp(command[0], command)
-    except OSError as e:
-        print(f"Error: Failed to execute command '{command[0]}': {e}", file=sys.stderr)
-        return e.errno
-
-
-def main() -> None:
-    """
-    Main entry point for the CLI tool.
-
-    It parses command-line arguments, sets up the environment,
-    applies the terminal decoration, and executes the target command.
+        Parsed arguments namespace
     """
     parser = argparse.ArgumentParser(
         prog="cli-env-decorator",
-        description="Display environment variables in a terminal footer while running a command.",
-        formatter_class=argparse.RawTextHelpFormatter,
+        description="Display environment variables as terminal decorations"
     )
+    
     parser.add_argument(
-        "command",
-        nargs=argparse.REMAINDER,
-        help="The command to run with the decorated environment.",
+        "--config", "-c",
+        type=Path,
+        help="Path to configuration file"
     )
+    
     parser.add_argument(
-        "--config",
-        "-c",
-        dest="config_file",
-        metavar="FILE",
-        help="Path to the configuration file (default: .env-decorator.json).",
+        "--env-file", "-e",
+        type=Path,
+        help="Path to environment file (e.g., .env)"
     )
+    
     parser.add_argument(
-        "--env",
-        "-e",
-        dest="env_file",
-        metavar="FILE",
-        help="Path to the environment file (default: .env).",
+        "--interactive", "-i",
+        action="store_true",
+        help="Run in interactive mode to select variables"
     )
+    
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show what would be displayed without applying"
+    )
+    
+    parser.add_argument(
+        "--no-restore",
+        action="store_true",
+        help="Don't restore terminal state on exit"
+    )
+    
+    parser.add_argument(
+        "--preview",
+        action="store_true",
+        help="Preview the decorator without applying to terminal"
+    )
+    
     parser.add_argument(
         "--version",
         action="version",
-        version="%(prog)s 0.1.0",
+        version="%(prog)s 0.1.0"
     )
+    
+    return parser.parse_args(args)
 
-    args = parser.parse_args()
 
-    if not args.command:
-        parser.error("A command to execute is required.")
-
+def main(args: Optional[list] = None) -> int:
+    """Main entry point for the CLI.
+    
+    Args:
+        args: Command-line arguments (defaults to sys.argv[1:])
+        
+    Returns:
+        Exit code (0 for success, non-zero for error)
+    """
     try:
-        config = Config.from_file(args.config_file) if args.config_file else Config()
-        if args.env_file:
-            config.env_file = args.env_file
+        parsed_args = parse_args(args)
+        console = Console()
+        
+        # Load configuration
+        config_manager = ConfigManager(parsed_args.config)
+        config = config_manager.load_config()
+        
+        # Override config with command-line arguments
+        if parsed_args.env_file:
+            config.env_file = parsed_args.env_file
+        config.dry_run = parsed_args.dry_run
+        config.restore_terminal = not parsed_args.no_restore
+        
+        # Load environment variables
+        env_loader = EnvLoader(config.env_file)
+        
+        if parsed_args.interactive:
+            # Interactive mode
+            selector = InteractiveSelector(env_loader, config, console)
+            selected_vars = selector.run_interactive_selection()
+            if not selected_vars:
+                console.print("[yellow]No variables selected. Exiting.")
+                return 0
+            config.selected_keys = list(selected_vars.keys())
+        
+        # Load selected variables
+        env_vars = env_loader.load(config.selected_keys)
+        
+        if not env_vars:
+            console.print("[yellow]No environment variables to display.")
+            return 0
+        
+        # Render the decoration
+        renderer = Renderer(config, console)
+        
+        if parsed_args.preview:
+            renderer.render_footer(env_vars, temporary=True)
+            console.print("\n[green]Preview complete. Press any key to continue...")
+            console.input()
+        else:
+            renderer.apply_decoration(env_vars)
+            
+            if config.dry_run:
+                console.print("\n[cyan]Dry run complete - no changes applied.")
+            else:
+                console.print("\n[green]Environment decoration applied.")
+                console.print("[dim]Press Ctrl+C to restore terminal...")
+                
+                try:
+                    import time
+                    while True:
+                        time.sleep(1)
+                except KeyboardInterrupt:
+                    if config.restore_terminal:
+                        renderer.restore_terminal()
+                        console.print("\n[yellow]Terminal restored.")
+        
+        return 0
+        
+    except ConfigurationError as e:
+        Console().print(f"[red]Configuration error: {e}")
+        return 1
+    except EnvironmentLoadError as e:
+        Console().print(f"[red]Environment loading error: {e}")
+        return 1
     except Exception as e:
-        print(f"Error loading configuration: {e}", file=sys.stderr)
-        sys.exit(1)
+        Console().print(f"[red]Unexpected error: {e}")
+        return 1
 
-    # Use the decorator as a context manager
-    @_handle_decorator_exception
-    def execute_and_decorate():
-        # The decorator's __enter__ will apply the decoration.
-        # The command is then executed in the decorated environment.
-        # The decorator's __exit__ will automatically clear the decoration.
-        with Decorator(config):
-            # Execute the command and replace the current process
-            # This will trigger the __exit__ of the decorator context manager
-            # when the command finishes.
-            _run_command(args.command)
 
-    execute_and_decorate()
+if __name__ == "__main__":
+    sys.exit(main())
