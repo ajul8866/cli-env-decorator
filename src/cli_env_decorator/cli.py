@@ -1,155 +1,95 @@
-"""Command-line interface for the CLI Env Decorator."""
+"""Command-line interface for cli-env-decorator."""
 
 import argparse
 import sys
 from pathlib import Path
 from typing import Optional
 
-from rich.console import Console
-
-from .config import DecoratorConfig, ConfigManager
-from .environment import EnvLoader
-from .renderer import Renderer
-from .interactive import InteractiveSelector
-from .exceptions import ConfigurationError, EnvironmentLoadError
+from .config import Config
+from .core import DecoratorCore
+from .exceptions import ConfigurationError, EnvironmentFileError
+from .loader import EnvironmentLoader
 
 
 def parse_args(args: Optional[list] = None) -> argparse.Namespace:
-    """Parse command-line arguments.
-    
-    Args:
-        args: List of arguments to parse (defaults to sys.argv[1:])
-        
-    Returns:
-        Parsed arguments namespace
-    """
+    """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
         prog="cli-env-decorator",
-        description="Display environment variables as terminal decorations"
+        description="Display environment variables in your terminal.",
     )
-    
     parser.add_argument(
-        "--config", "-c",
-        type=Path,
-        help="Path to configuration file"
+        "--env-file",
+        type=str,
+        default=".env",
+        help="Path to environment file (default: .env)",
     )
-    
     parser.add_argument(
-        "--env-file", "-e",
-        type=Path,
-        help="Path to environment file (e.g., .env)"
+        "--config-file",
+        type=str,
+        default=".env-decorator.json",
+        help="Path to configuration file (default: .env-decorator.json)",
     )
-    
-    parser.add_argument(
-        "--interactive", "-i",
-        action="store_true",
-        help="Run in interactive mode to select variables"
-    )
-    
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Show what would be displayed without applying"
+        help="Show what would be displayed without modifying the terminal",
     )
-    
     parser.add_argument(
-        "--no-restore",
+        "--interactive",
         action="store_true",
-        help="Don't restore terminal state on exit"
+        help="Enter interactive mode to select variables",
     )
-    
-    parser.add_argument(
-        "--preview",
-        action="store_true",
-        help="Preview the decorator without applying to terminal"
-    )
-    
-    parser.add_argument(
-        "--version",
-        action="version",
-        version="%(prog)s 0.1.0"
-    )
-    
     return parser.parse_args(args)
 
 
-def main(args: Optional[list] = None) -> int:
-    """Main entry point for the CLI.
-    
-    Args:
-        args: Command-line arguments (defaults to sys.argv[1:])
-        
-    Returns:
-        Exit code (0 for success, non-zero for error)
-    """
+def main() -> int:
+    """Main entry point for the CLI."""
     try:
-        parsed_args = parse_args(args)
-        console = Console()
-        
+        args = parse_args()
+
         # Load configuration
-        config_manager = ConfigManager(parsed_args.config)
-        config = config_manager.load_config()
-        
-        # Override config with command-line arguments
-        if parsed_args.env_file:
-            config.env_file = parsed_args.env_file
-        config.dry_run = parsed_args.dry_run
-        config.restore_terminal = not parsed_args.no_restore
-        
-        # Load environment variables
-        env_loader = EnvLoader(config.env_file)
-        
-        if parsed_args.interactive:
-            # Interactive mode
-            selector = InteractiveSelector(env_loader, config, console)
-            selected_vars = selector.run_interactive_selection()
-            if not selected_vars:
-                console.print("[yellow]No variables selected. Exiting.")
-                return 0
-            config.selected_keys = list(selected_vars.keys())
-        
-        # Load selected variables
-        env_vars = env_loader.load(config.selected_keys)
-        
-        if not env_vars:
-            console.print("[yellow]No environment variables to display.")
-            return 0
-        
-        # Render the decoration
-        renderer = Renderer(config, console)
-        
-        if parsed_args.preview:
-            renderer.render_footer(env_vars, temporary=True)
-            console.print("\n[green]Preview complete. Press any key to continue...")
-            console.input()
-        else:
-            renderer.apply_decoration(env_vars)
-            
-            if config.dry_run:
-                console.print("\n[cyan]Dry run complete - no changes applied.")
+        try:
+            config = Config.from_file(args.config_file)
+        except ConfigurationError as e:
+            print(f"Error loading configuration: {e}", file=sys.stderr)
+            return 1
+
+        # Load environment
+        try:
+            env_loader = EnvironmentLoader(args.env_file)
+            env_vars = env_loader.load()
+        except EnvironmentFileError as e:
+            print(f"Error loading environment file: {e}", file=sys.stderr)
+            return 1
+
+        # Initialize core
+        core = DecoratorCore(config=config, env_vars=env_vars)
+
+        if args.interactive:
+            from .interactive import InteractiveMode
+
+            interactive = InteractiveMode(core)
+            selected_vars = interactive.run()
+            if selected_vars:
+                core.set_selected_vars(selected_vars)
             else:
-                console.print("\n[green]Environment decoration applied.")
-                console.print("[dim]Press Ctrl+C to restore terminal...")
-                
-                try:
-                    import time
-                    while True:
-                        time.sleep(1)
-                except KeyboardInterrupt:
-                    if config.restore_terminal:
-                        renderer.restore_terminal()
-                        console.print("\n[yellow]Terminal restored.")
-        
+                print("No variables selected.", file=sys.stderr)
+                return 0
+
+        # Apply decorator
+        if args.dry_run:
+            output = core.render_decoration()
+            print(output)
+        else:
+            core.apply_decoration()
+
         return 0
-        
-    except ConfigurationError as e:
-        Console().print(f"[red]Configuration error: {e}")
-        return 1
-    except EnvironmentLoadError as e:
-        Console().print(f"[red]Environment loading error: {e}")
-        return 1
+
+    except KeyboardInterrupt:
+        print("\nOperation cancelled by user.", file=sys.stderr)
+        return 130
     except Exception as e:
-        Console().print(f"[red]Unexpected error: {e}")
+        print(f"Unexpected error: {e}", file=sys.stderr)
         return 1
 
 
