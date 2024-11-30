@@ -1,118 +1,139 @@
-"""Configuration management module."""
+"""Configuration management for CLI Environment Decorator.
 
-import json
+This module handles loading, validating, and managing the configuration
+for the environment decorator.
+"""
+
+from __future__ import annotations
+
+import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from .defaults import DEFAULT_CONFIG
-from .loader import FileLoader
-from .renderer import StringRenderer
+import yaml
+
+from cli_env_decorator.defaults import DEFAULT_CONFIG, DEFAULT_CONFIG_FILE
+from cli_env_decorator.exceptions import ConfigError
+
+logger = logging.getLogger(__name__)
 
 
-class ConfigManager:
-    """Manages configuration for the CLI environment decorator."""
+class Config:
+    """Manages configuration for the CLI Environment Decorator."""
 
-    def __init__(self, config_file: Optional[Union[str, Path]] = None):
-        """Initialize the configuration manager.
+    def __init__(self, config_path: Optional[Union[str, Path]] = None) -> None:
+        """Initialize configuration.
 
         Args:
-            config_file: Path to the configuration file.
+            config_path: Path to config file. If None, looks for default file.
         """
-        self.config_file = Path(config_file) if config_file else None
-        self._loader = FileLoader()
-        self._renderer = StringRenderer()
+        self._config_path = Path(config_path) if config_path else None
         self._config: Dict[str, Any] = DEFAULT_CONFIG.copy()
+        self._load_config()
 
-    def load_config(self, file_path: Optional[Union[str, Path]] = None) -> None:
-        """Load configuration from a file.
-
-        Args:
-            file_path: Path to the configuration file. If None, uses the instance's config_file.
-        """
-        path = Path(file_path) if file_path else self.config_file
-        if not path or not path.exists():
+    def _load_config(self) -> None:
+        """Load configuration from file or use defaults."""
+        config_file = self._find_config_file()
+        if not config_file or not config_file.exists():
+            logger.debug("No config file found, using defaults")
             return
 
         try:
-            loaded_config = self._loader.load_json_file(path)
-            self._config.update(loaded_config)
+            with open(config_file, "r", encoding="utf-8") as f:
+                user_config = yaml.safe_load(f) or {}
+            self._merge_config(user_config)
+            logger.info(f"Loaded configuration from {config_file}")
         except Exception as e:
-            raise ValueError(f"Failed to load configuration file '{path}': {e}")
+            raise ConfigError(f"Failed to load config from {config_file}: {e}")
 
-    def get(self, key: str, default: Optional[Any] = None) -> Any:
-        """Get a configuration value.
+    def _find_config_file(self) -> Optional[Path]:
+        """Find the configuration file in standard locations."""
+        if self._config_path:
+            return self._config_path
 
-        Args:
-            key: The configuration key (supports dot notation).
-            default: Default value if the key is not found.
+        # Check current directory
+        config_file = Path.cwd() / DEFAULT_CONFIG_FILE
+        if config_file.exists():
+            return config_file
 
-        Returns:
-            The configuration value or default.
-        """
-        keys = key.split('.')
-        value = self._config
+        # Check home directory
+        config_file = Path.home() / DEFAULT_CONFIG_FILE
+        if config_file.exists():
+            return config_file
 
-        for k in keys:
-            if isinstance(value, dict) and k in value:
-                value = value[k]
-            else:
-                return default
+        return None
 
-        return value
+    def _merge_config(self, user_config: Dict[str, Any]) -> None:
+        """Merge user configuration with defaults."""
+        def _merge(base: Dict[str, Any], update: Dict[str, Any]) -> Dict[str, Any]:
+            for key, value in update.items():
+                if key in base and isinstance(base[key], dict) and isinstance(value, dict):
+                    base[key] = _merge(base[key], value)
+                else:
+                    base[key] = value
+            return base
 
-    def set(self, key: str, value: Any) -> None:
-        """Set a configuration value.
+        self._config = _merge(self._config, user_config)
 
-        Args:
-            key: The configuration key (supports dot notation).
-            value: The value to set.
-        """
-        keys = key.split('.')
-        config = self._config
+    @property
+    def env_file(self) -> str:
+        """Get the environment file path."""
+        return self._config.get("env_file", ".env")
 
-        for k in keys[:-1]:
-            if k not in config:
-                config[k] = {}
-            config = config[k]
+    @property
+    def display_keys(self) -> List[str]:
+        """Get the list of keys to display."""
+        return self._config.get("display_keys", ["*"])
 
-        config[keys[-1]] = value
+    @property
+    def display_format(self) -> str:
+        """Get the display format string."""
+        return self._config.get("display_format", "{key}: {value}")
 
-    def get_display_keys(self) -> List[str]:
-        """Get the list of keys to display.
+    @property
+    def separator(self) -> str:
+        """Get the separator between variables."""
+        return self._config.get("separator", " | ")
 
-        Returns:
-            List of environment variable keys to display.
-        """
-        return self.get('display_keys', [])
+    @property
+    def position(self) -> str:
+        """Get the display position ('top' or 'bottom')."""
+        return self._config.get("position", "bottom").lower()
 
-    def get_format_template(self) -> str:
-        """Get the format template for display.
+    @property
+    def color(self) -> str:
+        """Get the default color."""
+        return self._config.get("color", "cyan")
 
-        Returns:
-            The format template string.
-        """
-        return self.get('format_template', '{key}={value}')
+    @property
+    def style(self) -> str:
+        """Get the default style."""
+        return self._config.get("style", "bold")
 
-    def get_separator(self) -> str:
-        """Get the separator for multiple variables.
+    @property
+    def group_config(self) -> Dict[str, Dict[str, Any]]:
+        """Get the group configuration."""
+        return self._config.get("group", {})
 
-        Returns:
-            The separator string.
-        """
-        return self.get('separator', ' | ')
+    def get_group_config(self, key: str) -> Optional[Dict[str, Any]]:
+        """Get configuration for a specific group."""
+        key_lower = key.lower()
+        for group_name, group_config in self.group_config.items():
+            if key_lower.startswith(group_name.lower()):
+                return group_config
+        return None
 
-    def save(self, file_path: Optional[Union[str, Path]] = None) -> None:
-        """Save the current configuration to a file.
+    def validate(self) -> None:
+        """Validate the configuration."""
+        if self.position not in ("top", "bottom"):
+            raise ConfigError(f"Invalid position: {self.position}. Must be 'top' or 'bottom'")
 
-        Args:
-            file_path: Path to save the configuration. If None, uses the instance's config_file.
-        """
-        path = Path(file_path) if file_path else self.config_file
-        if not path:
-            raise ValueError("No config file specified")
+        if not isinstance(self.display_keys, list):
+            raise ConfigError("display_keys must be a list")
 
-        try:
-            with open(path, 'w') as f:
-                json.dump(self._config, f, indent=2)
-        except Exception as e:
-            raise ValueError(f"Failed to save configuration to '{path}': {e}")
+        if not all(isinstance(k, str) for k in self.display_keys):
+            raise ConfigError("All display_keys must be strings")
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Return configuration as a dictionary."""
+        return self._config.copy()
