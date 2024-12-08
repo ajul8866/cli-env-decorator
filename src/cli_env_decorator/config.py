@@ -1,139 +1,107 @@
-"""Configuration management for CLI Environment Decorator.
-
-This module handles loading, validating, and managing the configuration
-for the environment decorator.
-"""
-
-from __future__ import annotations
-
-import logging
+"""Configuration management for cli-env-decorator."""
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-import yaml
+import toml
 
-from cli_env_decorator.defaults import DEFAULT_CONFIG, DEFAULT_CONFIG_FILE
+from cli_env_decorator.defaults import DEFAULT_CONFIG, DEFAULT_KEYS_TO_DISPLAY
 from cli_env_decorator.exceptions import ConfigError
-
-logger = logging.getLogger(__name__)
 
 
 class Config:
-    """Manages configuration for the CLI Environment Decorator."""
+    """Manages configuration for the environment decorator."""
 
-    def __init__(self, config_path: Optional[Union[str, Path]] = None) -> None:
-        """Initialize configuration.
+    def __init__(
+        self,
+        source_file: Union[str, Path] = ".env",
+        variables_to_display: Optional[List[str]] = None,
+        display_format: str = "KEY = VALUE",
+        footer_style: Optional[Dict[str, Any]] = None,
+    ):
+        self.source_file: Path = Path(source_file)
+        self.variables_to_display: List[str] = variables_to_display or []
+        self.display_format: str = display_format
+        self.footer_style: Dict[str, Any] = footer_style or DEFAULT_CONFIG["footer_style"]
 
-        Args:
-            config_path: Path to config file. If None, looks for default file.
-        """
-        self._config_path = Path(config_path) if config_path else None
-        self._config: Dict[str, Any] = DEFAULT_CONFIG.copy()
-        self._load_config()
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any], **overrides) -> "Config":
+        """Create a Config object from a dictionary."""
+        source_file = overrides.get(
+            "source_file", data.get("source_file", DEFAULT_CONFIG["source_file"])
+        )
+        variables_to_display = data.get(
+            "variables_to_display", DEFAULT_CONFIG["variables_to_display"]
+        )
+        display_format = data.get(
+            "display_format", DEFAULT_CONFIG["display_format"]
+        )
+        footer_style = data.get(
+            "footer_style", DEFAULT_CONFIG["footer_style"]
+        )
 
-    def _load_config(self) -> None:
-        """Load configuration from file or use defaults."""
-        config_file = self._find_config_file()
-        if not config_file or not config_file.exists():
-            logger.debug("No config file found, using defaults")
-            return
+        return cls(
+            source_file=source_file,
+            variables_to_display=variables_to_display,
+            display_format=display_format,
+            footer_style=footer_style,
+        )
+
+    @classmethod
+    def from_file(cls, config_path: Union[str, Path], **overrides) -> "Config":
+        """Load configuration from a TOML file."""
+        config_path = Path(config_path)
+        if not config_path.is_file():
+            # Use defaults if config file doesn't exist
+            return cls(**overrides)
 
         try:
-            with open(config_file, "r", encoding="utf-8") as f:
-                user_config = yaml.safe_load(f) or {}
-            self._merge_config(user_config)
-            logger.info(f"Loaded configuration from {config_file}")
+            with open(config_path, "r", encoding="utf-8") as f:
+                data = toml.load(f)
+            # The top-level key in the toml file is expected to be 'tool.cli_env_decorator'
+            decorator_config = data.get("tool", {}).get("cli_env_decorator", {})
+            return cls.from_dict(decorator_config, **overrides)
+        except toml.TomlDecodeError as e:
+            raise ConfigError(f"Could not parse config file '{config_path}': {e}") from e
         except Exception as e:
-            raise ConfigError(f"Failed to load config from {config_file}: {e}")
-
-    def _find_config_file(self) -> Optional[Path]:
-        """Find the configuration file in standard locations."""
-        if self._config_path:
-            return self._config_path
-
-        # Check current directory
-        config_file = Path.cwd() / DEFAULT_CONFIG_FILE
-        if config_file.exists():
-            return config_file
-
-        # Check home directory
-        config_file = Path.home() / DEFAULT_CONFIG_FILE
-        if config_file.exists():
-            return config_file
-
-        return None
-
-    def _merge_config(self, user_config: Dict[str, Any]) -> None:
-        """Merge user configuration with defaults."""
-        def _merge(base: Dict[str, Any], update: Dict[str, Any]) -> Dict[str, Any]:
-            for key, value in update.items():
-                if key in base and isinstance(base[key], dict) and isinstance(value, dict):
-                    base[key] = _merge(base[key], value)
-                else:
-                    base[key] = value
-            return base
-
-        self._config = _merge(self._config, user_config)
-
-    @property
-    def env_file(self) -> str:
-        """Get the environment file path."""
-        return self._config.get("env_file", ".env")
-
-    @property
-    def display_keys(self) -> List[str]:
-        """Get the list of keys to display."""
-        return self._config.get("display_keys", ["*"])
-
-    @property
-    def display_format(self) -> str:
-        """Get the display format string."""
-        return self._config.get("display_format", "{key}: {value}")
-
-    @property
-    def separator(self) -> str:
-        """Get the separator between variables."""
-        return self._config.get("separator", " | ")
-
-    @property
-    def position(self) -> str:
-        """Get the display position ('top' or 'bottom')."""
-        return self._config.get("position", "bottom").lower()
-
-    @property
-    def color(self) -> str:
-        """Get the default color."""
-        return self._config.get("color", "cyan")
-
-    @property
-    def style(self) -> str:
-        """Get the default style."""
-        return self._config.get("style", "bold")
-
-    @property
-    def group_config(self) -> Dict[str, Dict[str, Any]]:
-        """Get the group configuration."""
-        return self._config.get("group", {})
-
-    def get_group_config(self, key: str) -> Optional[Dict[str, Any]]:
-        """Get configuration for a specific group."""
-        key_lower = key.lower()
-        for group_name, group_config in self.group_config.items():
-            if key_lower.startswith(group_name.lower()):
-                return group_config
-        return None
+            raise ConfigError(f"Could not read config file '{config_path}': {e}") from e
 
     def validate(self) -> None:
         """Validate the configuration."""
-        if self.position not in ("top", "bottom"):
-            raise ConfigError(f"Invalid position: {self.position}. Must be 'top' or 'bottom'")
+        if not self.source_file:
+            raise ConfigError("Source file path cannot be empty.")
 
-        if not isinstance(self.display_keys, list):
-            raise ConfigError("display_keys must be a list")
+        if not isinstance(self.variables_to_display, list):
+            raise ConfigError("'variables_to_display' must be a list of strings.")
 
-        if not all(isinstance(k, str) for k in self.display_keys):
-            raise ConfigError("All display_keys must be strings")
+        if not self.display_format:
+            raise ConfigError("'display_format' cannot be empty.")
+
+        valid_placeholders = {"key", "value", "group"}
+        format_placeholders = {
+            part.strip("{}").lower() for part in self.display_format.split() if "{}" in part
+        }
+        if not format_placeholders.issubset(valid_placeholders):
+            raise ConfigError(
+                f"Invalid placeholders in 'display_format'. Allowed: {valid_placeholders}"
+            )
 
     def to_dict(self) -> Dict[str, Any]:
-        """Return configuration as a dictionary."""
-        return self._config.copy()
+        """Serialize the configuration to a dictionary."""
+        return {
+            "source_file": str(self.source_file),
+            "variables_to_display": self.variables_to_display,
+            "display_format": self.display_format,
+            "footer_style": self.footer_style,
+        }
+
+    def get_variable_groups(self) -> Dict[str, List[str]]:
+        """Group variables by their .NET-style prefix."""
+        groups = {}
+        for var in self.variables_to_display:
+            if ":" in var:
+                group, key = var.split(":", 1)
+                if group not in groups:
+                    groups[group] = []
+                groups[group].append(key)
+        return groups
