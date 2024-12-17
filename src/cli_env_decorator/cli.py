@@ -1,89 +1,176 @@
-"""CLI entrypoint for the cli-env-decorator tool."""
+"""Command-line interface for cli-env-decorator."""
+
 import argparse
 import sys
 from pathlib import Path
 from typing import List, Optional
 
-from cli_env_decorator import __version__
-from cli_env_decorator.config import Config
-from cli_env_decorator.core import EnvDecorator
-from cli_env_decorator.exceptions import ConfigError, DecoratorError, FileError
+from . import __version__
+from .config import load_config
+from .core import run_decorator
+from .exceptions import ConfigError, DecoratorError, EnvFileError
 
 
-def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    """Parse command-line arguments."""
+def create_parser() -> argparse.ArgumentParser:
+    """Create the command-line argument parser.
+
+    Returns:
+        Configured argument parser
+    """
     parser = argparse.ArgumentParser(
         prog="cli-env-decorator",
-        description="Display environment variables from a file in a terminal footer.",
+        description="A CLI tool to fetch and display environment secrets in terminal decoration.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  cli-env-decorator --env-file .env
+  cli-env-decorator --env-file .env --variables API_KEY,DB_URL
+  cli-env-decorator --config-file config.json
+  cli-env-decorator --format-string "[{key}]={value}" --position header
+        """
     )
+
     parser.add_argument(
-        "-v",
         "--version",
         action="version",
-        version=f"%(prog)s {__version__}",
-        help="Show version number and exit.",
+        version=__version__
     )
-    # Changed from positional to named argument for clarity
+
     parser.add_argument(
-        "--source",
-        type=Path,
-        default=Path(".env"),
-        metavar="FILE",
-        help="Path to the environment file (default: .env)",
+        "--env-file",
+        type=str,
+        help="Path to the environment file (.env)"
     )
+
     parser.add_argument(
-        "-c",
-        "--config",
-        type=Path,
-        default=Path(".env-decorator.toml"),
-        metavar="FILE",
-        help="Path to the configuration file (default: .env-decorator.toml)",
+        "--config-file",
+        type=str,
+        help="Path to the configuration file (JSON or YAML)"
     )
+
     parser.add_argument(
-        "--interactive",
+        "--variables",
+        nargs="+",
+        help="List of variable names to display (space-separated)"
+    )
+
+    parser.add_argument(
+        "--format-string",
+        type=str,
+        help="Format string for variable display (e.g., '{key}: {value}')"
+    )
+
+    parser.add_argument(
+        "--position",
+        choices=["header", "footer"],
+        help="Position where to display the variables (header or footer)"
+    )
+
+    parser.add_argument(
+        "--grouping",
         action="store_true",
-        help="Run in interactive mode to select keys to display.",
+        default=None,
+        help="Enable .NET-style grouping (ConnectionStrings:Default)"
     )
+
     parser.add_argument(
-        "--dry-run",
+        "--no-grouping",
         action="store_true",
-        help="Show what would be displayed without applying the decorator.",
+        default=None,
+        help="Disable .NET-style grouping"
     )
-    return parser.parse_args(argv)
+
+    parser.add_argument(
+        "--hide-on-empty",
+        action="store_true",
+        default=None,
+        help="Hide display if no variables are found"
+    )
+
+    parser.add_argument(
+        "--no-hide-on-empty",
+        action="store_true",
+        default=None,
+        help="Show empty display if no variables are found"
+    )
+
+    parser.add_argument(
+        "--padding",
+        type=int,
+        help="Padding around the display"
+    )
+
+    parser.add_argument(
+        "--delimiter",
+        type=str,
+        help="Delimiter between variables"
+    )
+
+    parser.add_argument(
+        "--alignment",
+        choices=["left", "center", "right"],
+        help="Text alignment (left, center, or right)"
+    )
+
+    return parser
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    """Run the main CLI logic."""
-    args = parse_args(argv)
+    """Main entry point for the CLI.
+
+    Args:
+        argv: Command-line arguments (defaults to sys.argv[1:])
+
+    Returns:
+        Exit code (0 for success, 1 for error)
+    """
+    parser = create_parser()
+    args = parser.parse_args(argv)
 
     try:
-        # Load configuration with override for the source file path
-        config = Config.from_file(args.config, source_file=args.source)
-        
-        if args.interactive:
-            from cli_env_decorator.interactive import select_keys_interactively
-            selected_keys = select_keys_interactively(config.variables_to_display)
-            config.variables_to_display = selected_keys
+        # Handle mutually exclusive grouping options
+        grouping_enabled = None
+        if args.grouping:
+            grouping_enabled = True
+        elif args.no_grouping:
+            grouping_enabled = False
 
-        decorator = EnvDecorator(config)
-        
-        if args.dry_run:
-            print("Dry run - would display:")
-            for line in decorator._get_formatted_lines():
-                print(line)
-            return 0
-        else:
-            decorator.apply()
-            return 0
+        # Handle mutually exclusive hide_on_empty options
+        hide_on_empty = None
+        if args.hide_on_empty:
+            hide_on_empty = True
+        elif args.no_hide_on_empty:
+            hide_on_empty = False
 
-    except (ConfigError, FileError, DecoratorError) as e:
-        print(f"Error: {e}", file=sys.stderr)
+        config = load_config(
+            config_file=args.config_file,
+            env_file=args.env_file,
+            variables=args.variables,
+            format_string=args.format_string,
+            position=args.position,
+            grouping_enabled=grouping_enabled,
+            hide_on_empty=hide_on_empty,
+            padding=args.padding,
+            delimiter=args.delimiter,
+            alignment=args.alignment,
+        )
+
+        run_decorator(config)
+        return 0
+
+    except ConfigError as e:
+        print(f"Configuration error: {e}", file=sys.stderr)
+        return 1
+    except EnvFileError as e:
+        print(f"Environment file error: {e}", file=sys.stderr)
+        return 1
+    except DecoratorError as e:
+        print(f"Decorator error: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print("\nOperation cancelled by user.", file=sys.stderr)
+        print("\nOperation cancelled by user", file=sys.stderr)
         return 1
     except Exception as e:
-        print(f"An unexpected error occurred: {e}", file=sys.stderr)
+        print(f"Unexpected error: {e}", file=sys.stderr)
         return 1
 
 
