@@ -1,250 +1,228 @@
-"""Configuration management for cli-env-decorator."""
+"""
+Configuration management for CLI Env Decorator.
 
+This module handles loading and validating configuration from files.
+"""
+
+from __future__ import annotations
+
+import json
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional
 
-from . import defaults
-from .exceptions import ConfigError
+from .defaults import DEFAULT_CONFIG_PATH, get_default_config
+from .exceptions import ConfigurationError, ValidationError
+from .io import ensure_directory_exists, is_file_readable, load_json_file
 
 
 class Config:
-    """Configuration for the CLI environment decorator."""
+    """Configuration manager for the CLI Env Decorator."""
 
-    def __init__(
-        self,
-        env_file: Optional[Union[str, Path]] = None,
-        config_file: Optional[Union[str, Path]] = None,
-        variables: Optional[List[str]] = None,
-        format_string: Optional[str] = None,
-        position: Optional[str] = None,
-        grouping_enabled: Optional[bool] = None,
-        hide_on_empty: Optional[bool] = None,
-        padding: Optional[int] = None,
-        delimiter: Optional[str] = None,
-        alignment: Optional[str] = None,
-    ):
-        """Initialize configuration.
+    def __init__(self, config_data: Optional[Dict[str, Any]] = None):
+        """
+        Initialize Config with optional configuration data.
 
         Args:
-            env_file: Path to the environment file (.env)
-            config_file: Path to the configuration file
-            variables: List of variables to display
-            format_string: Format string for display
-            position: Position of the display (header/footer)
-            grouping_enabled: Enable .NET-style grouping
-            hide_on_empty: Hide display if no variables are found
-            padding: Padding around the display
-            delimiter: Delimiter between variables
-            alignment: Text alignment (left/center/right)
+            config_data: Optional dictionary with configuration values.
+                        If not provided, default values will be used.
         """
-        self.env_file = Path(env_file) if env_file else None
-        self.config_file = Path(config_file) if config_file else None
-        self.variables = variables or defaults.DEFAULT_VARIABLES
-        self.format_string = format_string or defaults.DEFAULT_FORMAT_STRING
-        self.position = position or defaults.DEFAULT_POSITION
-        self.grouping_enabled = grouping_enabled if grouping_enabled is not None else defaults.DEFAULT_GROUPING_ENABLED
-        self.hide_on_empty = hide_on_empty if hide_on_empty is not None else defaults.DEFAULT_HIDE_ON_EMPTY
-        self.padding = padding if padding is not None else defaults.DEFAULT_PADDING
-        self.delimiter = delimiter or defaults.DEFAULT_DELIMITER
-        self.alignment = alignment or defaults.DEFAULT_ALIGNMENT
+        self._data = config_data or {}
+        self._validate_config_data(self._data)
 
-        # Validate configuration
-        self._validate()
+    @property
+    def data(self) -> Dict[str, Any]:
+        """Get the configuration data."""
+        return self._data.copy()
+
+    @property
+    def display_keys(self) -> List[str]:
+        """Get the list of keys to display."""
+        return self._data.get("display_keys", [])
+
+    @property
+    def group_separator(self) -> str:
+        """Get the group separator string."""
+        return self._data.get("group_separator", ":")
+
+    @property
+    def source_file(self) -> Optional[str]:
+        """Get the source file path."""
+        return self._data.get("source_file")
+
+    @property
+    def footer_style(self) -> Dict[str, Any]:
+        """Get the footer style configuration."""
+        return self._data.get("footer_style", {})
+
+    @property
+    def key_format(self) -> str:
+        """Get the key format string."""
+        return self._data.get("key_format", "{}")
+
+    @property
+    def value_format(self) -> str:
+        """Get the value format string."""
+        return self._data.get("value_format", "{}")
+
+    @property
+    def mask_values(self) -> bool:
+        """Get whether to mask values in output."""
+        return self._data.get("mask_values", False)
+
+    @property
+    def mask_char(self) -> str:
+        """Get the character to use for masking."""
+        return self._data.get("mask_char", "*")
 
     @classmethod
-    def from_file(cls, config_path: Union[str, Path]) -> "Config":
-        """Load configuration from a file.
+    def from_file(cls, config_path: Optional[str] = None) -> Config:
+        """
+        Load configuration from a file.
 
         Args:
-            config_path: Path to the configuration file
+            config_path: Path to configuration file. If None, uses default.
 
         Returns:
-            Config instance with loaded values
+            Config instance
 
         Raises:
-            ConfigError: If configuration file cannot be loaded or parsed
+            ConfigurationError: If the configuration file cannot be loaded
+                               or is invalid.
         """
-        path = Path(config_path)
-        if not path.exists():
-            # Return default configuration if file doesn't exist
-            return cls()
+        # Use default path if none provided
+        if config_path is None:
+            config_path = DEFAULT_CONFIG_PATH
+
+        # Convert to Path object for easier handling
+        config_path = Path(config_path)
+
+        # If file doesn't exist, return default config
+        if not config_path.exists():
+            return cls(get_default_config())
+
+        # Validate file permissions
+        if not is_file_readable(config_path):
+            raise ConfigurationError(f"Configuration file is not readable: {config_path}")
 
         try:
-            if path.suffix == '.json':
-                import json
-                with open(path, 'r') as f:
-                    data = json.load(f)
-            elif path.suffix in ['.yaml', '.yml']:
-                try:
-                    import yaml
-                    with open(path, 'r') as f:
-                        data = yaml.safe_load(f)
-                except ImportError:
-                    raise ConfigError("PyYAML is required to load YAML config files")
-            else:
-                raise ConfigError(f"Unsupported config file format: {path.suffix}")
+            config_data = load_json_file(config_path)
+            if not isinstance(config_data, dict):
+                raise ConfigurationError(
+                    f"Configuration file must contain a JSON object, got {type(config_data).__name__}"
+                )
+            return cls(config_data)
+        except json.JSONDecodeError as e:
+            raise ConfigurationError(f"Invalid JSON in configuration file {config_path}: {e}")
         except Exception as e:
-            raise ConfigError(f"Failed to load config from {path}: {e}")
+            raise ConfigurationError(f"Error loading configuration from {config_path}: {e}")
 
-        return cls(**data)
-
-    @classmethod
-    def from_env(cls) -> "Config":
-        """Load configuration from environment variables.
-
-        Returns:
-            Config instance with values from environment
+    def save(self, config_path: Optional[str] = None) -> None:
         """
-        kwargs = {}
-        
-        if 'ENV_DECORATOR_ENV_FILE' in os.environ:
-            kwargs['env_file'] = os.environ['ENV_DECORATOR_ENV_FILE']
-        if 'ENV_DECORATOR_CONFIG_FILE' in os.environ:
-            kwargs['config_file'] = os.environ['ENV_DECORATOR_CONFIG_FILE']
-        if 'ENV_DECORATOR_VARIABLES' in os.environ:
-            kwargs['variables'] = os.environ['ENV_DECORATOR_VARIABLES'].split(',')
-        if 'ENV_DECORATOR_FORMAT_STRING' in os.environ:
-            kwargs['format_string'] = os.environ['ENV_DECORATOR_FORMAT_STRING']
-        if 'ENV_DECORATOR_POSITION' in os.environ:
-            kwargs['position'] = os.environ['ENV_DECORATOR_POSITION']
-        if 'ENV_DECORATOR_GROUPING_ENABLED' in os.environ:
-            kwargs['grouping_enabled'] = os.environ['ENV_DECORATOR_GROUPING_ENABLED'].lower() == 'true'
-        if 'ENV_DECORATOR_HIDE_ON_EMPTY' in os.environ:
-            kwargs['hide_on_empty'] = os.environ['ENV_DECORATOR_HIDE_ON_EMPTY'].lower() == 'true'
-        if 'ENV_DECORATOR_PADDING' in os.environ:
-            try:
-                kwargs['padding'] = int(os.environ['ENV_DECORATOR_PADDING'])
-            except ValueError:
-                pass  # Use default if invalid
-        if 'ENV_DECORATOR_DELIMITER' in os.environ:
-            kwargs['delimiter'] = os.environ['ENV_DECORATOR_DELIMITER']
-        if 'ENV_DECORATOR_ALIGNMENT' in os.environ:
-            kwargs['alignment'] = os.environ['ENV_DECORATOR_ALIGNMENT']
-
-        return cls(**kwargs)
-
-    def _validate(self) -> None:
-        """Validate the configuration values.
-
-        Raises:
-            ConfigError: If configuration is invalid
-        """
-        if self.position not in ['header', 'footer']:
-            raise ConfigError(f"Invalid position: {self.position}. Must be 'header' or 'footer'")
-
-        if self.alignment not in ['left', 'center', 'right']:
-            raise ConfigError(f"Invalid alignment: {self.alignment}. Must be 'left', 'center', or 'right'")
-
-        if self.padding < 0:
-            raise ConfigError("Padding must be non-negative")
-
-        if self.env_file and not self.env_file.exists():
-            raise ConfigError(f"Environment file not found: {self.env_file}")
-
-    def to_dict(self) -> Dict[str, Any]:
-        """Convert configuration to a dictionary.
-
-        Returns:
-            Dictionary representation of the configuration
-        """
-        return {
-            'env_file': str(self.env_file) if self.env_file else None,
-            'config_file': str(self.config_file) if self.config_file else None,
-            'variables': self.variables,
-            'format_string': self.format_string,
-            'position': self.position,
-            'grouping_enabled': self.grouping_enabled,
-            'hide_on_empty': self.hide_on_empty,
-            'padding': self.padding,
-            'delimiter': self.delimiter,
-            'alignment': self.alignment,
-        }
-
-    def save(self, path: Optional[Union[str, Path]] = None) -> None:
-        """Save configuration to a file.
+        Save configuration to a file.
 
         Args:
-            path: Path to save the configuration to. If None, uses self.config_file
+            config_path: Path to save the configuration. If None,
+                        uses the default path.
 
         Raises:
-            ConfigError: If configuration cannot be saved
+            ConfigurationError: If the configuration cannot be saved.
         """
-        target_path = Path(path) if path else self.config_file
-        if not target_path:
-            raise ConfigError("No path specified for saving configuration")
+        # Use default path if none provided
+        if config_path is None:
+            config_path = DEFAULT_CONFIG_PATH
 
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        data = self.to_dict()
+        # Convert to Path object for easier handling
+        config_path = Path(config_path)
 
         try:
-            if target_path.suffix == '.json':
-                import json
-                with open(target_path, 'w') as f:
-                    json.dump(data, f, indent=2)
-            elif target_path.suffix in ['.yaml', '.yml']:
-                try:
-                    import yaml
-                    with open(target_path, 'w') as f:
-                        yaml.dump(data, f, default_flow_style=False, sort_keys=False)
-                except ImportError:
-                    raise ConfigError("PyYAML is required to save YAML config files")
-            else:
-                raise ConfigError(f"Unsupported config file format: {target_path.suffix}")
+            # Ensure parent directory exists
+            ensure_directory_exists(config_path.parent)
+
+            # Validate data before saving
+            self._validate_config_data(self._data)
+
+            # Write to file
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump(self._data, f, indent=2)
         except Exception as e:
-            raise ConfigError(f"Failed to save config to {target_path}: {e}")
+            raise ConfigurationError(f"Error saving configuration to {config_path}: {e}")
 
+    def update(self, **kwargs) -> None:
+        """
+        Update configuration with new values.
 
-def load_config(
-    config_file: Optional[Union[str, Path]] = None,
-    env_file: Optional[Union[str, Path]] = None,
-    variables: Optional[List[str]] = None,
-    **kwargs
-) -> Config:
-    """Load configuration from various sources.
+        Args:
+            **kwargs: Configuration key-value pairs to update.
 
-    Priority order:
-    1. Direct arguments
-    2. Configuration file
-    3. Environment variables
-    4. Default values
+        Raises:
+            ValidationError: If any of the provided values are invalid.
+        """
+        # Create a copy of current data for validation
+        updated_data = self._data.copy()
+        updated_data.update(kwargs)
 
-    Args:
-        config_file: Path to configuration file
-        env_file: Path to environment file
-        variables: List of variables to display
-        **kwargs: Additional configuration arguments
+        # Validate the updated data
+        self._validate_config_data(updated_data)
 
-    Returns:
-        Loaded configuration
-    """
-    # Start with default config
-    config = Config(env_file=env_file, variables=variables, **kwargs)
+        # Apply updates if validation passed
+        self._data.update(kwargs)
 
-    # Override with environment variables
-    env_config = Config.from_env()
-    env_dict = env_config.to_dict()
-    # Remove None values
-    env_dict = {k: v for k, v in env_dict.items() if v is not None}
-    
-    # Override with config file if specified
-    if config_file:
-        file_config = Config.from_file(config_file)
-        config_dict = file_config.to_dict()
-        # Remove None values
-        config_dict = {k: v for k, v in config_dict.items() if v is not None}
-        # Merge: file overrides env
-        merged_dict = {**env_dict, **config_dict}
-    else:
-        merged_dict = env_dict
+    def reset(self) -> None:
+        """Reset configuration to default values."""
+        self._data = get_default_config()
 
-    # Override with direct arguments
-    direct_dict = {
-        'env_file': env_file,
-        'variables': variables,
-        **{k: v for k, v in kwargs.items() if v is not None}
-    }
-    # Merge: direct arguments have highest priority
-    final_dict = {**merged_dict, **direct_dict}
+    def _validate_config_data(self, config_data: Dict[str, Any]) -> None:
+        """
+        Validate configuration data.
 
-    return Config(**final_dict)
+        Args:
+            config_data: Configuration data to validate.
+
+        Raises:
+            ValidationError: If the configuration data is invalid.
+        """
+        if not isinstance(config_data, dict):
+            raise ValidationError(f"Configuration must be a dictionary, got {type(config_data).__name__}")
+
+        # Validate display_keys
+        display_keys = config_data.get("display_keys", [])
+        if not isinstance(display_keys, list):
+            raise ValidationError("display_keys must be a list")
+
+        if not all(isinstance(key, str) for key in display_keys):
+            raise ValidationError("All display_keys must be strings")
+
+        # Validate group_separator
+        group_separator = config_data.get("group_separator", ":")
+        if not isinstance(group_separator, str):
+            raise ValidationError("group_separator must be a string")
+
+        # Validate source_file
+        source_file = config_data.get("source_file")
+        if source_file is not None and not isinstance(source_file, str):
+            raise ValidationError("source_file must be a string if provided")
+
+        # Validate footer_style
+        footer_style = config_data.get("footer_style", {})
+        if not isinstance(footer_style, dict):
+            raise ValidationError("footer_style must be a dictionary")
+
+        # Validate key_format and value_format
+        key_format = config_data.get("key_format", "{}")
+        value_format = config_data.get("value_format", "{}")
+
+        if not isinstance(key_format, str):
+            raise ValidationError("key_format must be a string")
+
+        if not isinstance(value_format, str):
+            raise ValidationError("value_format must be a string")
+
+        # Validate mask_values and mask_char
+        mask_values = config_data.get("mask_values", False)
+        if not isinstance(mask_values, bool):
+            raise ValidationError("mask_values must be a boolean")
+
+        mask_char = config_data.get("mask_char", "*")
+        if not isinstance(mask_char, str) or len(mask_char) != 1:
+            raise ValidationError("mask_char must be a single character")
