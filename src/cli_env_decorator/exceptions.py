@@ -1,36 +1,31 @@
-"""Custom exceptions for the CLI Env Decorator package."""
+"""Exception classes for CLI environment decorator."""
 
 
-class CLIEnvDecoratorError(Exception):
-    """Base exception for all CLI Env Decorator errors."""
+class CliEnvDecoratorError(Exception):
+    """Base exception class for all CLI environment decorator errors."""
     pass
 
 
-class ConfigurationError(CLIEnvDecoratorError):
-    """Raised when there's an error in configuration."""
+class ConfigError(CliEnvDecoratorError):
+    """Raised when there is an error in configuration."""
     pass
 
 
-class EnvironmentLoadError(CLIEnvDecoratorError):
-    """Raised when loading environment variables fails."""
+class FileLoadError(CliEnvDecoratorError):
+    """Raised when there is an error loading a file."""
     pass
 
 
-class RenderError(CLIEnvDecoratorError):
-    """Raised when rendering the display fails."""
+class RenderError(CliEnvDecoratorError):
+    """Raised when there is an error rendering the output."""
     pass
 
 
-class InteractiveModeError(CLIEnvDecoratorError):
-    """Raised when interactive mode operations fail."""
+class TerminalError(CliEnvDecoratorError):
+    """Raised when there is an error with terminal operations."""
     pass
 
 
-class FileAccessError(CLIEnvDecoratorError):
-    """Raised when file access operations fail."""
-    pass
-
-
-class TerminalError(CLIEnvDecoratorError):
-    """Raised when terminal operations fail."""
+class InteractiveError(CliEnvDecoratorError):
+    """Raised when there is an error in interactive mode."""
     pass
