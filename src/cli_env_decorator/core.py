@@ -1,129 +1,162 @@
-"""Core functionality for the CLI environment decorator."""
-from pathlib import Path
-from typing import Dict, Any, Optional, Set
+import os
+import signal
+import sys
+import time
+from typing import Dict, Optional, Set
 
-from cli_env_decorator.config import load_config
-from cli_env_decorator.exceptions import FileLoadError
-from cli_env_decorator.loader import load_dotenv, get_env_file_path
-from cli_env_decorator.renderer import Renderer
-from cli_env_decorator.terminal import TerminalManager
-
-
-def flatten_dict(
-    data: Dict[str, Any],
-    parent_key: str = "",
-    separator: str = ":",
-) -> Dict[str, str]:
-    """Flatten a nested dictionary into a single level.
-
-    Args:
-        data: The dictionary to flatten
-        parent_key: The parent key for nested items
-        separator: The separator to use between keys
-
-    Returns:
-        A flattened dictionary with string keys and values
-    """
-    items: list[tuple[str, str]] = []
-    for key, value in data.items():
-        new_key = f"{parent_key}{separator}{key}" if parent_key else key
-        if isinstance(value, dict):
-            items.extend(flatten_dict(value, new_key, separator=separator).items())
-        else:
-            items.append((new_key, str(value)))
-    return dict(items)
+from .config import Configuration, Config
+from .environment import EnvironmentVariables, EnvironmentVariablesManager
+from .exceptions import CliDecoratorError, ConfigError, InvalidEnvironmentError
+from .renderer import Renderer
+from .terminal import Terminal
+from .io import clear_line
 
 
-def filter_environment(
-    env_vars: Dict[str, Any],
-    include_keys: Optional[Set[str]] = None,
-    exclude_keys: Optional[Set[str]] = None,
-) -> Dict[str, Any]:
-    """Filter environment variables based on include/exclude lists.
-
-    Args:
-        env_vars: Dictionary of environment variables
-        include_keys: Set of keys to include (None means all)
-        exclude_keys: Set of keys to exclude
-
-    Returns:
-        Filtered dictionary of environment variables
-    """
-    if include_keys is None and exclude_keys is None:
-        return env_vars
-
-    result = {}
-    for key, value in env_vars.items():
-        if include_keys is not None and key not in include_keys:
-            continue
-        if exclude_keys is not None and key in exclude_keys:
-            continue
-        result[key] = value
-
-    return result
-
-
-class EnvironmentDecorator:
-    """Main class for the CLI environment decorator."""
+class DecoratorCore:
+    """Core logic for managing the CLI decorator lifecycle."""
 
     def __init__(
         self,
-        config_file: Optional[Path | str] = None,
-        env_file: Optional[Path | str] = None,
-    ) -> None:
-        """Initialize the decorator.
+        config: Optional[Configuration] = None,
+        terminal: Optional[Terminal] = None,
+        renderer: Optional[Renderer] = None,
+        env_manager: Optional[EnvironmentVariablesManager] = None,
+    ):
+        self._config = config or Config()
+        self._terminal = terminal or Terminal()
+        self._renderer = renderer or Renderer(self._terminal)
+        self._env_manager = env_manager or EnvironmentVariablesManager(self._config)
+        self._active_keys: Set[str] = set()
+        self._env_vars: Optional[EnvironmentVariables] = None
 
-        Args:
-            config_file: Path to the configuration file
-            env_file: Path to the environment file
-        """
-        self.config = load_config(config_file)
-        self.env_vars: Dict[str, Any] = {}
-        self.renderer = None
-        self.terminal = None
-        self.renderer = Renderer(self.config)
-        self.terminal = TerminalManager()
-
-        # Load environment variables if specified
-        if env_file:
-            self.load_environment(env_file)
-
-    def load_environment(self, env_file: Optional[Path | str] = None) -> None:
-        """Load environment variables from a file.
-
-        Args:
-            env_file: Path to the environment file
-        """
+    def start(self, env_file_path: Optional[str] = None) -> None:
+        """Initialize and start the decorator."""
         try:
-            if env_file:
-                env_path = get_env_file_path(env_file)
-            else:
-                env_path = get_env_file_path()
+            self._load_environment_variables(env_file_path)
+            self._setup_signal_handlers()
+            self._display_initial_state()
+        except ConfigError as e:
+            raise CliDecoratorError(f"Configuration error: {e}") from e
+        except InvalidEnvironmentError as e:
+            raise CliDecoratorError(f"Environment loading failed: {e}") from e
+        except CliDecoratorError as e:
+            raise CliDecoratorError(f"Failed to start decorator: {e}") from e
 
-            loaded_vars = load_dotenv(env_path)
-            # Flatten nested variables for filtering
-            flat_vars = flatten_dict(loaded_vars)
-            # Apply filters
-            self.env_vars = filter_environment(
-                flat_vars,
-                set(self.config.include_keys),
-                set(self.config.exclude_keys),
-            )
-        except (FileNotFoundError, FileLoadError):
-            # Silently continue if no env file is found or can't be loaded
-            pass
+    def stop(self) -> None:
+        """Clean up and stop the decorator."""
+        try:
+            if self._env_vars is not None and not self._env_vars.empty:
+                self._terminal.restore_cursor()
+                clear_line()
+                self._terminal.flush()
+        finally:
+            self._active_keys.clear()
+            self._env_vars = None
 
-    def display(self) -> None:
-        """Display the environment variables in the terminal."""
-        if not self.env_vars:
+    def update(self, changes: Dict[str, str]) -> None:
+        """Update display for specific key changes."""
+        if not changes:
+            return
+        
+        try:
+            self._terminal.move_to_last_line()
+            clear_line()
+            display_vars = self._filter_variables()
+            self._renderer.render(display_vars, self._active_keys)
+            self._terminal.flush()
+        except Exception as e:
+            self._terminal.print_error(f"Failed to update display: {e}")
+
+    def reload_config(self) -> None:
+        """Reload configuration and refresh display."""
+        try:
+            self._config.reload()
+            self._env_vars = self._env_manager.load_from_file()
+            if self._env_vars is not None and not self._env_vars.empty:
+                self._terminal.move_to_last_line()
+                clear_line()
+                display_vars = self._filter_variables()
+                self._renderer.render(display_vars, self._active_keys)
+                self._terminal.flush()
+        except (ConfigError, InvalidEnvironmentError) as e:
+            self._terminal.print_error(f"Failed to reload configuration: {e}")
+
+    def watch(self, poll_interval: float = 5.0) -> None:
+        """Watch environment file for changes and update display."""
+        if not self._env_vars or not hasattr(self._env_vars, 'path') or not self._env_vars.path:
+            self._terminal.print_error("Cannot watch: no valid environment file loaded")
             return
 
-        # Render the decoration
-        content = self.renderer.render(self.env_vars)
-        if content:
-            # Write to terminal
-            self.terminal.write(content)
+        self._terminal.print_info(f"Watching for changes in {self._env_vars.path}...")
+        last_mtime = self._get_file_mtime(self._env_vars.path)
 
-    def run(self) -> None:
-        """Run the decorator."""
-        self.display()
+        try:
+            while True:
+                time.sleep(poll_interval)
+                if not self._env_vars or not self._env_vars.path:
+                    break
+                    
+                current_mtime = self._get_file_mtime(self._env_vars.path)
+                if current_mtime != last_mtime:
+                    self._terminal.print_info("Environment file changed, reloading...")
+                    self._load_environment_variables(self._env_vars.path)
+                    self._display_initial_state()
+                    last_mtime = current_mtime
+        except KeyboardInterrupt:
+            self._terminal.print_info("Stopping watcher...")
+        except Exception as e:
+            self._terminal.print_error(f"Error watching file: {e}")
+
+    def _load_environment_variables(self, env_file_path: Optional[str] = None) -> None:
+        """Load environment variables from file."""
+        self._env_vars = self._env_manager.load_from_file(env_file_path)
+        if self._env_vars is None:
+            raise InvalidEnvironmentError("Failed to load environment variables")
+        
+        if self._env_vars.empty:
+            self._terminal.print_warning(
+                f"No displayable environment variables found in {env_file_path or 'default path'}"
+            )
+        else:
+            self._terminal.print_info(f"Loaded {len(self._env_vars.data)} variables from {self._env_vars.path}")
+            
+    def _setup_signal_handlers(self) -> None:
+        """Setup signal handlers for graceful shutdown."""
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, self._signal_handler)
+
+    def _signal_handler(self, signum, frame) -> None:
+        """Handle shutdown signals."""
+        self._terminal.print_info("\nReceived shutdown signal, cleaning up...")
+        self.stop()
+        sys.exit(0)
+
+    def _filter_variables(self) -> Dict[str, str]:
+        """Filter variables based on configuration."""
+        if self._env_vars is None:
+            return {}
+            
+        display_vars = {}
+        if not self._config.display_keys:
+            display_vars = self._env_vars.data
+        else:
+            for key in self._config.display_keys:
+                if key in self._env_vars.data:
+                    display_vars[key] = self._env_vars.data[key]
+
+        self._active_keys = set(display_vars.keys())
+        return display_vars
+
+    def _get_file_mtime(self, path: str) -> float:
+        """Get file modification time safely."""
+        try:
+            return os.path.getmtime(path)
+        except OSError:
+            return -1.0
+
+    def _display_initial_state(self) -> None:
+        """Display the initial state of variables."""
+        if self._env_vars is not None and not self._env_vars.empty:
+            display_vars = self._filter_variables()
+            self._renderer.render(display_vars, self._active_keys)
+            self._terminal.flush()

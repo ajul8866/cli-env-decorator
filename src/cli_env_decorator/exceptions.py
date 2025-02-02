@@ -1,21 +1,40 @@
-"""Custom exceptions for the cli-env-decorator package."""
+"""Custom exceptions for the CLI environment decorator."""
 
 
 class CliDecoratorError(Exception):
-    """Base exception for the cli-env-decorator package."""
+    """Base exception for CLI decorator errors."""
+
+    def __init__(self, message: str, details: dict = None):
+        super().__init__(message)
+        self.message = message
+        self.details = details or {}
 
 
 class ConfigError(CliDecoratorError):
-    """Raised for errors related to configuration loading or validation."""
+    """Raised when configuration is invalid or cannot be loaded."""
+    pass
 
 
-class ConfigFileNotFoundError(ConfigError):
-    """Raised when a specified configuration file cannot be found."""
+class FileError(CliDecoratorError):
+    """Raised when file operations fail."""
+    pass
 
 
-class EnvFileNotFoundError(CliDecoratorError):
-    """Raised when the environment file cannot be found."""
+class InvalidEnvironmentError(CliDecoratorError):
+    """Raised when environment variable loading fails."""
+    pass
 
 
-class DecoratorError(CliDecoratorError):
-    """Raised for errors related to the terminal decorator."""
+class RendererError(CliDecoratorError):
+    """Raised when rendering operations fail."""
+    pass
+
+
+class TerminalError(CliDecoratorError):
+    """Raised when terminal operations fail."""
+    pass
+
+
+class ValidationError(CliDecoratorError):
+    """Raised when validation fails."""
+    pass

@@ -1,129 +1,64 @@
-"""Input/Output utilities for cli-env-decorator.
-
-This module provides a centralized layer for all terminal input and output
-operations, abstracting away direct calls to `print()` and `input()` and
-allowing for better testability and consistent behavior.
-"""
-from __future__ import annotations
-
+import os
 import sys
-from typing import Any, Optional
-
-from .terminal import Terminal
+from typing import TextIO
 
 
-class IO:
-    """Handles all input/output operations for the application."""
+class IOManager:
+    """Manages input/output operations for the CLI decorator."""
 
-    def __init__(self, terminal: Optional[Terminal] = None):
-        """Initialize the IO handler.
-        
-        Args:
-            terminal: An optional Terminal instance for output.
-                      If None, output goes to sys.stdout.
-        """
-        self.terminal = terminal
-        self._stdout = sys.stdout
-        self._stderr = sys.stderr
+    def __init__(self, input_stream: TextIO = None, output_stream: TextIO = None, error_stream: TextIO = None):
+        self.stdin = input_stream or sys.stdin
+        self.stdout = output_stream or sys.stdout
+        self.stderr = error_stream or sys.stderr
 
-    def write(self, text: str, *, file: Optional[Any] = None) -> None:
-        """Write text to a file stream (defaults to stdout).
-        
-        Args:
-            text: The text to write.
-            file: The file stream to write to. Defaults to sys.stdout.
-        """
-        output_stream = file or self._stdout
+    def write(self, text: str, stream: TextIO = None) -> None:
+        """Write text to the specified stream."""
+        output_stream = stream or self.stdout
         try:
             output_stream.write(text)
             output_stream.flush()
-        except Exception as e:
-            # As a last resort, write to stderr if stdout fails
-            if output_stream is not self._stderr:
-                self._stderr.write(f"Error writing to output: {e}\n")
-                self._stderr.write(text)
-                self._stderr.flush()
-            else:
-                # If even stderr fails, we can't do much
+        except (BrokenPipeError, OSError) as e:
+            try:
+                output_stream.close()
+            except Exception:
                 pass
+            # Silently ignore pipe errors to prevent "Error: [Errno 32] Broken pipe"
+            # This is common when piping to `head` or other commands that close early
 
-    def writeln(self, text: str, *, file: Optional[Any] = None) -> None:
-        """Write text to a file stream followed by a newline.
-        
-        Args:
-            text: The text to write.
-            file: The file stream to write to. Defaults to sys.stdout.
-        """
-        self.write(f"{text}\n", file=file)
+    def writeln(self, text: str, stream: TextIO = None) -> None:
+        """Write text followed by a newline to the specified stream."""
+        self.write(f"{text}\n", stream)
 
-    def prompt(self, prompt: str, default: Optional[str] = None) -> str:
-        """Prompt the user for input from stdin.
-        
-        Args:
-            prompt: The message to display to the user.
-            default: An optional default value if the user just presses Enter.
-            
-        Returns:
-            The string entered by the user, or the default value.
-        """
+    def read_line(self, prompt: str = "") -> str:
+        """Read a line from input with optional prompt."""
         try:
-            if default:
-                full_prompt = f"{prompt} [{default}]: "
-            else:
-                full_prompt = f"{prompt}: "
-            self.write(full_prompt)
-            
-            user_input = sys.stdin.readline()
-            
-            if not user_input:  # EOF
-                return default or ""
-                
-            user_input = user_input.strip("\n")
-            
-            return user_input if user_input else (default or "")
-        except (EOFError, KeyboardInterrupt):
-            return default or ""
-        except Exception:
-            # Fail gracefully, returning default if available
-            return default or ""
+            if prompt:
+                self.write(prompt, self.stderr)
+            return self.stdin.readline().rstrip("\n")
+        except (KeyboardInterrupt, EOFError):
+            return ""
 
-    def display_error(self, message: str) -> None:
-        """Display an error message to stderr.
-        
-        Args:
-            message: The error message to display.
-        """
-        self.writeln(f"Error: {message}", file=self._stderr)
+    def get_terminal_size(self) -> tuple:
+        """Get terminal size (rows, cols)."""
+        try:
+            rows, cols = os.get_terminal_size()
+            return rows, cols
+        except OSError:
+            # Default size if terminal detection fails
+            return 24, 80
 
-    def display_success(self, message: str) -> None:
-        """Display a success message.
-        
-        Args:
-            message: The success message to display.
-        """
-        if self.terminal:
-            self.writeln(self.terminal.success(message))
-        else:
-            self.writeln(message)
 
-    def display_warning(self, message: str) -> None:
-        """Display a warning message to stderr.
-        
-        Args:
-            message: The warning message to display.
-        """
-        if self.terminal:
-            self.writeln(self.terminal.warning(message), file=self._stderr)
-        else:
-            self.writeln(f"Warning: {message}", file=self._stderr)
+def clear_line() -> None:
+    """Clear the current terminal line."""
+    try:
+        print("\033[K", end="")
+    except (BrokenPipeError, OSError):
+        pass
 
-    def display_info(self, message: str) -> None:
-        """Display an informational message.
-        
-        Args:
-            message: The info message to display.
-        """
-        if self.terminal:
-            self.writeln(self.terminal.info(message))
-        else:
-            self.writeln(message)
+
+def move_cursor_up(lines: int = 1) -> None:
+    """Move cursor up by specified number of lines."""
+    try:
+        print(f"\033[{lines}A", end="")
+    except (BrokenPipeError, OSError):
+        pass
