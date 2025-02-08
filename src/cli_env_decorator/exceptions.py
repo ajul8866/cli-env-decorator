@@ -1,40 +1,33 @@
-"""Custom exceptions for the CLI environment decorator."""
-
-
-class CliDecoratorError(Exception):
-    """Base exception for CLI decorator errors."""
-
-    def __init__(self, message: str, details: dict = None):
-        super().__init__(message)
-        self.message = message
-        self.details = details or {}
-
-
-class ConfigError(CliDecoratorError):
-    """Raised when configuration is invalid or cannot be loaded."""
+class CliEnvDecoratorError(Exception):
+    """Base exception for the CLI Environment Decorator project."""
     pass
 
 
-class FileError(CliDecoratorError):
-    """Raised when file operations fail."""
+class ConfigurationError(CliEnvDecoratorError):
+    """Raised when there's an issue with the configuration."""
     pass
 
 
-class InvalidEnvironmentError(CliDecoratorError):
-    """Raised when environment variable loading fails."""
+class EnvFileError(CliEnvDecoratorError):
+    """Raised when there's an issue reading the environment file."""
     pass
 
 
-class RendererError(CliDecoratorError):
-    """Raised when rendering operations fail."""
+class ValidationError(CliEnvDecoratorError):
+    """Raised when validation of environment variables fails."""
     pass
 
 
-class TerminalError(CliDecoratorError):
-    """Raised when terminal operations fail."""
+class RenderingError(CliEnvDecoratorError):
+    """Raised when there's an issue rendering the decoration."""
     pass
 
 
-class ValidationError(CliDecoratorError):
-    """Raised when validation fails."""
+class InteractiveError(CliEnvDecoratorError):
+    """Raised when there's an issue in interactive mode."""
+    pass
+
+
+class IoError(CliEnvDecoratorError):
+    """Raised when there's an issue with file I/O operations."""
     pass
