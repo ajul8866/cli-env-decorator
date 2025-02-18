@@ -1,84 +1,124 @@
-"""Interactive mode for cli-env-decorator."""
-from __future__ import annotations
+"""Interactive selection of environment variables to display."""
 
-from .io import IO
+from typing import Dict, List, Set, Tuple, Any, Optional
+
 from .config import Config
-from .exceptions import UserCancelError, ConfigError
-from .terminal import Terminal
+from .loader import EnvLoader
 
 
-def run_interactive_setup(existing_config: Optional[Config] = None) -> Config:
-    """Run an interactive configuration setup.
-    
-    Args:
-        existing_config: An existing Config object to use as a base.
-                        If provided, its values will be used as defaults.
-    
-    Returns:
-        A new Config object populated with user responses.
-    
-    Raises:
-        UserCancelError: If the user chooses to cancel the setup.
-    """
-    terminal = Terminal()
-    io = IO(terminal=terminal)
+class InteractiveSelector:
+    """Handles interactive selection of variables."""
 
-    if existing_config:
-        io.display_info("Configuring cli-env-decorator (using existing config as defaults)...")
-    else:
-        io.display_info("Configuring cli-env-decorator...")
+    def __init__(self, config: Config, loader: EnvLoader):
+        self.config = config
+        self.loader = loader
 
-    # 1. Source file path
-    default_source = existing_config.source_file if existing_config else ".env"
-    source_file = io.prompt("Enter path to environment file", default=default_source)
-    if not source_file:
-        io.display_error("Source file path cannot be empty.")
-        raise UserCancelError()
+    def select_variables(self) -> Set[str]:
+        """Interactively select which variables to display."""
+        all_vars = self._group_variables()
+        return self._run_selection(all_vars)
 
-    # 2. Variables to display
-    default_vars_str = existing_config.display_vars_str if existing_config else ""
-    prompt_vars = "Enter keys to display (comma-separated)"
-    if default_vars_str:
-        prompt_vars += f" [{default_vars_str}]"
-    display_vars_str = io.prompt(prompt_vars, default=default_vars_str)
+    def _group_variables(self) -> List[Tuple[str, List[str]]]:
+        """Group variables for better display."""
+        groups = {}
+        env_vars = self.loader.get_all_variables()
+        
+        for key in env_vars:
+            if ':' in key:
+                group = key.split(':', 1)[0]
+                suffix = key.split(':', 1)[1]
+                groups.setdefault(group, []).append(f"{group}:{suffix}")
+            else:
+                groups.setdefault('_ungrouped_', []).append(key)
+        
+        result = []
+        for group_name, keys in groups.items():
+            if group_name == '_ungrouped_':
+                result.append(('General', sorted(keys)))
+            else:
+                result.append((group_name, sorted(keys)))
+        
+        return sorted(result, key=lambda x: x[0])
 
-    display_vars = []
-    if display_vars_str:
-        display_vars = [v.strip() for v in display_vars_str.split(",") if v.strip()]
+    def _run_selection(self, groups: List[Tuple[str, List[str]]]) -> Set[str]:
+        """Run the interactive selection process."""
+        import sys
+        import termios
+        import tty
+        
+        selected: Set[str] = set(self.config.display.variables)
+        
+        print("\nEnvironment Variable Selector")
+        print("Use arrow keys to navigate, Space to toggle, Enter to confirm")
+        print("\n")
+        
+        current_row = 0
+        all_items = self._flatten_groups(groups)
+        
+        while True:
+            self._display_selection(groups, selected, current_row)
+            
+            fd = sys.stdin.fileno()
+            old_settings = termios.tcgetattr(fd)
+            try:
+                tty.setraw(sys.stdin.fileno())
+                ch = sys.stdin.read(1)
+                
+                if ch == '\x1b':
+                    ch = sys.stdin.read(2)
+                    if ch == '[A':
+                        current_row = max(0, current_row - 1)
+                    elif ch == '[B':
+                        current_row = min(len(all_items) - 1, current_row + 1)
+                elif ch == ' ':
+                    item = all_items[current_row]
+                    if item in selected:
+                        selected.remove(item)
+                    else:
+                        selected.add(item)
+                elif ch == '\r' or ch == '\n':
+                    break
+                elif ch == '\x03':  # Ctrl+C
+                    print("\n\nSelection cancelled")
+                    return set(self.config.display.variables)
+            finally:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        
+        print("\n\nSelection confirmed!")
+        return selected
 
-    # 3. Separator
-    default_sep = existing_config.separator if existing_config else " | "
-    separator = io.prompt("Enter separator for key-value pairs", default=default_sep)
-    if not separator:
-        separator = " | " # Fallback
+    def _flatten_groups(self, groups: List[Tuple[str, List[str]]]) -> List[str]:
+        """Create a flat list of all items for navigation."""
+        items = []
+        for _, keys in groups:
+            items.extend(keys)
+        return items
 
-    # 4. Position
-    default_pos = existing_config.position.value if existing_config else "footer"
-    position_choice = io.prompt(
-        "Display position [footer/header]",
-        default=default_pos
-    ).lower()
-    try:
-        from .config import Position
-        position = Position(position_choice)
-    except ValueError:
-        io.display_warning(f"Invalid position '{position_choice}'. Defaulting to footer.")
-        position = Position.FOOTER
-
-    # 5. Create and validate the new config
-    try:
-        new_config = Config(
-            source_file=source_file,
-            display_vars=display_vars,
-            separator=separator,
-            position=position
-        )
-        # Trigger validation
-        _ = new_config.display_vars_str
-    except ConfigError as e:
-        io.display_error(f"Configuration error: {e}")
-        raise UserCancelError() from e
-
-    io.display_success("Configuration complete.")
-    return new_config
-
+    def _display_selection(self, groups: List[Tuple[str, List[str]]],
+                          selected: Set[str], current_row: int) -> None:
+        """Display the current selection state."""
+        import sys
+        import os
+        
+        sys.stdout.write('\033[H\033[J')
+        
+        y = 0
+        all_items = self._flatten_groups(groups)
+        
+        for group_name, keys in groups:
+            sys.stdout.write(f"\033[1;36m{group_name}\033[0m\n")
+            y += 1
+            
+            for key in keys:
+                marker = '●' if key in selected else '○'
+                
+                if y == current_row:
+                    sys.stdout.write(f"\033[7m  {marker} {key}\033[0m\n")
+                else:
+                    sys.stdout.write(f"  {marker} {key}\n")
+                y += 1
+            
+            sys.stdout.write("\n")
+            y += 1
+        
+        sys.stdout.flush()
