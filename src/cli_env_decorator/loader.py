@@ -1,123 +1,196 @@
-"""Environment variable loading logic."""
+"""Environment variable loading functionality."""
+
 import os
+import logging
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Set, List
 
-from cli_env_decorator.exceptions import FileNotFoundError, FileLoadError
+from dotenv import dotenv_values
+from .exceptions import FileError, LoaderError
+from .io import read_text_file
 
-
-def parse_env_line(line: str) -> tuple[str, str] | None:
-    """Parse a single line from an env file.
-
-    Args:
-        line: A line from the environment file
-
-    Returns:
-        A tuple of (key, value) if the line is a valid assignment,
-        None if the line is a comment or empty.
-    """
-    line = line.strip()
-    if not line or line.startswith('#'):
-        return None
-
-    if '=' not in line:
-        return None
-
-    key, value = line.split('=', 1)
-    # Remove surrounding quotes if present
-    if (value.startswith('"') and value.endswith('"')) or (
-        value.startswith("'") and value.endswith("'")
-    ):
-        value = value[1:-1]
-
-    return key.strip(), value.strip()
+logger = logging.getLogger(__name__)
 
 
-def load_dotenv(
-    file_path: Path | str,
-    encoding: str = "utf-8",
-) -> Dict[str, Any]:
+def load_env_file(file_path: Path) -> Dict[str, str]:
     """Load environment variables from a .env file.
 
     Args:
-        file_path: Path to the .env file
-        encoding: File encoding (default: utf-8)
+        file_path: Path to the .env file.
 
     Returns:
-        Dictionary of environment variables
+        Dictionary of environment variables.
 
     Raises:
-        FileNotFoundError: If the file doesn't exist
-        FileLoadError: If there's an error reading the file
+        FileError: If the file cannot be read.
     """
-    file_path = Path(file_path)
-    if not file_path.exists():
-        raise FileNotFoundError(f"Environment file not found: {file_path}")
+    if not file_path.is_file():
+        raise FileError(f"Environment file not found: {file_path}")
 
-    env_vars: Dict[str, Any] = {}
     try:
-        with open(file_path, encoding=encoding) as f:
-            for line_num, line in enumerate(f, 1):
-                result = parse_env_line(line)
-                if result:
-                    key, value = result
-                    # Handle nested .NET-style keys (e.g., ConnectionStrings:DefaultConnection)
-                    if ':' in key:
-                        parts = key.split(':')
-                        current = env_vars
-                        for part in parts[:-1]:
-                            if part not in current:
-                                current[part] = {}
-                            current = current[part]
-                        current[parts[-1]] = value
-                    else:
-                        env_vars[key] = value
-    except (OSError, UnicodeDecodeError) as e:
-        raise FileLoadError(f"Error loading environment file: {e}") from e
+        # Use dotenv_values to parse the file without modifying os.environ
+        env_vars = dotenv_values(str(file_path))
+        return dict(env_vars)
+    except Exception as e:
+        raise LoaderError(f"Failed to load environment file {file_path}: {e}")
+
+
+def load_env_files(file_paths: List[Path], merge_strategy: str = "override") -> Dict[str, str]:
+    """Load environment variables from multiple files.
+
+    Args:
+        file_paths: List of paths to .env files.
+        merge_strategy: How to merge variables from multiple files.
+                      "override" (default): Later files override earlier ones.
+                      "keep_first": Keep first occurrence of each variable.
+
+    Returns:
+        Merged dictionary of environment variables.
+    """
+    merged_vars: Dict[str, str] = {}
+    seen_vars: Set[str] = set()
+
+    for file_path in file_paths:
+        try:
+            env_vars = load_env_file(file_path)
+
+            if merge_strategy == "keep_first":
+                for key, value in env_vars.items():
+                    if key not in seen_vars:
+                        merged_vars[key] = value
+                        seen_vars.add(key)
+            else:  # override strategy
+                merged_vars.update(env_vars)
+
+            logger.debug(f"Loaded {len(env_vars)} variables from {file_path}")
+
+        except FileError:
+            # Skip missing files silently
+            logger.debug(f"Skipping missing environment file: {file_path}")
+            continue
+        except LoaderError as e:
+            logger.warning(f"Error loading environment file {file_path}: {e}")
+            continue
+
+    return merged_vars
+
+
+def load_environment_from_config(config: Dict[str, Any]) -> Dict[str, str]:
+    """Load environment variables based on configuration.
+
+    Args:
+        config: Configuration dictionary.
+
+    Returns:
+        Dictionary of loaded environment variables.
+    """
+    # Get base directory from config or use current directory
+    base_dir = Path(config.get("base_dir", "."))
+
+    # Get environment file paths from config
+    env_files = config.get("env_files", [".env"])
+    if not isinstance(env_files, list):
+        env_files = [env_files]
+
+    # Convert string paths to Path objects
+    file_paths = []
+    for env_file in env_files:
+        file_path = base_dir / env_file
+        file_paths.append(file_path)
+
+    # Get merge strategy from config
+    merge_strategy = config.get("merge_strategy", "override")
+    if merge_strategy not in ["override", "keep_first"]:
+        logger.warning(
+            f"Invalid merge_strategy '{merge_strategy}'. Using 'override'."
+        )
+        merge_strategy = "override"
+
+    # Load and merge environment variables
+    env_vars = load_env_files(file_paths, merge_strategy)
 
     return env_vars
 
 
-def get_env_file_path(
-    file_path: Optional[str | Path] = None,
-    search_paths: Optional[list[Path]] = None,
-) -> Path:
-    """Find the environment file.
+def filter_variables(
+    env_vars: Dict[str, str], patterns: List[str], case_sensitive: bool = True
+) -> Dict[str, str]:
+    """Filter environment variables based on patterns.
 
     Args:
-        file_path: Explicit path to look for
-        search_paths: List of directories to search in
+        env_vars: Dictionary of environment variables.
+        patterns: List of patterns to match variable names.
+        case_sensitive: Whether matching should be case sensitive.
 
     Returns:
-        Path to the environment file
-
-    Raises:
-        FileNotFoundError: If no environment file is found
+        Filtered dictionary of environment variables.
     """
-    if file_path:
-        path = Path(file_path)
-        if path.exists():
-            return path
-        raise FileNotFoundError(f"Environment file not found: {file_path}")
+    import fnmatch
 
-    # Default search locations
-    if search_paths is None:
-        search_paths = [
-            Path.cwd(),
-            Path.cwd() / ".env",
-            Path.cwd() / "config",
-            Path.home(),
-        ]
+    if not case_sensitive:
+        # Convert all keys to lowercase for case-insensitive matching
+        lower_vars = {k.lower(): v for k, v in env_vars.items()}
+        patterns = [p.lower() for p in patterns]
 
-    # Try common .env file names
-    env_names = [".env", "environment", "env", ".env.local"]
+        filtered = {}
+        for pattern in patterns:
+            for key, value in lower_vars.items():
+                if fnmatch.fnmatch(key, pattern):
+                    # Find the original case-sensitive key
+                    for orig_key, orig_value in env_vars.items():
+                        if orig_key.lower() == key:
+                            filtered[orig_key] = orig_value
+                            break
+        return filtered
+    else:
+        filtered = {}
+        for pattern in patterns:
+            for key, value in env_vars.items():
+                if fnmatch.fnmatch(key, pattern):
+                    filtered[key] = value
+        return filtered
 
-    for search_path in search_paths:
-        for env_name in env_names:
-            test_path = search_path / env_name if search_path.is_dir() else search_path
-            if test_path.exists() and test_path.is_file():
-                return test_path
 
-    raise FileNotFoundError(
-        "No environment file found. Please specify a file path or ensure one exists in the search paths."
-    )
+def expand_variables(env_vars: Dict[str, str]) -> Dict[str, str]:
+    """Expand variables in environment variable values.
+
+    Args:
+        env_vars: Dictionary of environment variables.
+
+    Returns:
+        Dictionary with expanded variable values.
+    """
+    expanded = {}
+    for key, value in env_vars.items():
+        try:
+            # Expand variables using os.path.expandvars
+            expanded_value = os.path.expandvars(value)
+            expanded[key] = expanded_value
+        except Exception as e:
+            logger.warning(f"Failed to expand variable '{key}': {e}")
+            expanded[key] = value
+
+    return expanded
+
+
+def validate_variables(
+    env_vars: Dict[str, str], required_vars: Optional[List[str]] = None
+) -> List[str]:
+    """Validate that required environment variables are present.
+
+    Args:
+        env_vars: Dictionary of environment variables.
+        required_vars: List of required variable names.
+
+    Returns:
+        List of missing variable names.
+    """
+    if not required_vars:
+        return []
+
+    missing = []
+    for var in required_vars:
+        if var not in env_vars or not env_vars[var]:
+            missing.append(var)
+
+    return missing
