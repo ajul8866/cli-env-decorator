@@ -1,153 +1,156 @@
-"""Terminal utilities and TUI components."""
+"""Terminal utilities for getting terminal dimensions and cursor control."""
 
 import os
 import sys
-from typing import Optional, Dict, Any, Tuple
+import shutil
+from typing import Tuple, Optional
+
+from cli_env_decorator.exceptions import TerminalError
 
 
-class TerminalInfo:
-    """Get information about the terminal."""
+class TerminalController:
+    """Provides methods for interacting with the terminal."""
 
     @staticmethod
     def get_size() -> Tuple[int, int]:
-        """Get terminal size (rows, cols)."""
-        try:
-            return os.get_terminal_size()
-        except OSError:
-            return (24, 80)  # Default size
-
-    @staticmethod
-    def get_position() -> Optional[Tuple[int, int]]:
-        """Get current cursor position."""
-        if not sys.stdout.isatty():
-            return None
+        """Get the current terminal size (columns, rows).
         
-        import sys
-        old_settings = termios.tcgetattr(sys.stdin.fileno())
-        try:
-            import termios
-            import tty
-            tty.setraw(sys.stdin.fileno())
-            sys.stdout.write("\033[6n")
-            sys.stdout.flush()
+        Returns:
+            A tuple of (columns, rows)
             
-            response = ''
-            while True:
-                char = sys.stdin.read(1)
-                if char == 'R':
-                    break
-                response += char
-            
-            if response.startswith('\033['):
-                coords = response[2:].split(';')
-                if len(coords) == 2:
-                    return (int(coords[0]), int(coords[1]))
-        except:
-            pass
-        finally:
-            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_settings)
-        
-        return None
-
+        Raises:
+            TerminalError: If terminal size cannot be determined
+        """
+        try:
+            columns, rows = shutil.get_terminal_size()
+            return columns, rows
+        except (ValueError, OSError) as e:
+            raise TerminalError(f"Could not determine terminal size: {e}")
+    
     @staticmethod
-    def supports_color() -> bool:
-        """Check if terminal supports color."""
+    def move_cursor_up(lines: int = 1) -> None:
+        """Move the cursor up by the specified number of lines.
+        
+        Args:
+            lines: Number of lines to move up
+            
+        Raises:
+            TerminalError: If cursor movement is not supported
+        """
         if not sys.stdout.isatty():
-            return False
+            return
         
-        term = os.environ.get('TERM', '').lower()
-        if 'color' in term or term in ('xterm', 'xterm-256color', 'screen'):
-            return True
-        
-        if os.environ.get('COLORTERM'):
-            return True
-        
-        return False
-
-
-class TUI:
-    """Terminal User Interface utilities."""
-
+        try:
+            # Check for terminal capabilities
+            if hasattr(sys.stdout, 'write'):
+                sys.stdout.write(f'\033[{lines}A')
+                sys.stdout.flush()
+        except (AttributeError, OSError) as e:
+            raise TerminalError(f"Failed to move cursor: {e}")
+    
     @staticmethod
     def clear_line() -> None:
-        """Clear the current line."""
-        sys.stdout.write('\r\033[K')
-        sys.stdout.flush()
-
+        """Clear the current line from cursor position to the end.
+        
+        Raises:
+            TerminalError: If line clearing is not supported
+        """
+        if not sys.stdout.isatty():
+            return
+        
+        try:
+            if hasattr(sys.stdout, 'write'):
+                sys.stdout.write('\033[K')
+                sys.stdout.flush()
+        except (AttributeError, OSError) as e:
+            raise TerminalError(f"Failed to clear line: {e}")
+    
     @staticmethod
-    def move_cursor(row: int = 0, col: int = 0) -> None:
-        """Move cursor to position."""
-        if row:
-            sys.stdout.write(f"\033[{row}{'B' if row > 0 else 'A'}")
-        if col:
-            sys.stdout.write(f"\033[{col}{'C' if col > 0 else 'D'}")
-        sys.stdout.flush()
-
-    @staticmethod
-    def save_cursor() -> None:
-        """Save current cursor position."""
-        sys.stdout.write('\033[s')
-        sys.stdout.flush()
-
-    @staticmethod
-    def restore_cursor() -> None:
-        """Restore saved cursor position."""
-        sys.stdout.write('\033[u')
-        sys.stdout.flush()
-
+    def move_cursor_to_beginning() -> None:
+        """Move the cursor to the beginning of the current line.
+        
+        Raises:
+            TerminalError: If cursor movement is not supported
+        """
+        if not sys.stdout.isatty():
+            return
+        
+        try:
+            if hasattr(sys.stdout, 'write'):
+                sys.stdout.write('\r')
+                sys.stdout.flush()
+        except (AttributeError, OSError) as e:
+            raise TerminalError(f"Failed to move cursor: {e}")
+    
     @staticmethod
     def hide_cursor() -> None:
-        """Hide the cursor."""
-        sys.stdout.write('\033[?25l')
-        sys.stdout.flush()
-
+        """Hide the terminal cursor.
+        
+        Raises:
+            TerminalError: If cursor hiding is not supported
+        """
+        if not sys.stdout.isatty():
+            return
+        
+        try:
+            if hasattr(sys.stdout, 'write'):
+                sys.stdout.write('\033[?25l')
+                sys.stdout.flush()
+        except (AttributeError, OSError) as e:
+            raise TerminalError(f"Failed to hide cursor: {e}")
+    
     @staticmethod
     def show_cursor() -> None:
-        """Show the cursor."""
-        sys.stdout.write('\033[?25h')
-        sys.stdout.flush()
-
+        """Show the terminal cursor.
+        
+        Raises:
+            TerminalError: If cursor showing is not supported
+        """
+        if not sys.stdout.isatty():
+            return
+        
+        try:
+            if hasattr(sys.stdout, 'write'):
+                sys.stdout.write('\033[?25h')
+                sys.stdout.flush()
+        except (AttributeError, OSError) as e:
+            raise TerminalError(f"Failed to show cursor: {e}")
+    
     @staticmethod
-    def create_box(width: int, height: int, title: str = '') -> str:
-        """Create a text box."""
-        if width < 3 or height < 3:
-            return ''
+    def supports_color() -> bool:
+        """Check if the terminal supports ANSI color codes.
         
-        lines = []
+        Returns:
+            True if colors are supported, False otherwise
+        """
+        # Check environment variables
+        term = os.environ.get('TERM', '').lower()
+        colorterm = os.environ.get('COLORTERM', '').lower()
         
-        # Top border
-        top = '┌' + '─' * (width - 2) + '┐'
-        if title:
-            title_len = min(len(title), width - 4)
-            start = (width - title_len - 2) // 2
-            top = (
-                '┌' + '─' * start +
-                f' {title[:title_len]} ' +
-                '─' * (width - start - title_len - 4) +
-                '┐'
-            )
-        lines.append(top)
+        # Check for common color-supporting terminals
+        if colorterm in ('truecolor', '24bit'):
+            return True
         
-        # Middle
-        for _ in range(height - 2):
-            lines.append('│' + ' ' * (width - 2) + '│')
+        if any(color_term in term for color_term in ('xterm', 'screen', 'tmux', 'rxvt', 'konsole', 'gnome')):
+            return True
         
-        # Bottom
-        lines.append('└' + '─' * (width - 2) + '┐')
+        # Check for color-specific environment variables
+        if os.environ.get('FORCE_COLOR') == '1':
+            return True
         
-        return '\n'.join(lines)
-
+        if os.environ.get('NO_COLOR') is not None:
+            return False
+        
+        # Check if we're in a TTY
+        return sys.stdout.isatty()
+    
     @staticmethod
-    def progress_bar(current: int, total: int, width: int = 50,
-                     prefix: str = '', suffix: str = '') -> str:
-        """Create a progress bar."""
-        if total == 0:
-            percent = 100
-        else:
-            percent = min(100, (current / total) * 100)
+    def supports_unicode() -> bool:
+        """Check if the terminal likely supports Unicode characters.
         
-        filled = int(width * percent // 100)
-        bar = '█' * filled + '░' * (width - filled)
-        
-        parts = [prefix, f'[{bar}]', f'{percent:5.1f}%', suffix]
-        return ' '.join(filter(None, parts))
+        Returns:
+            True if Unicode is likely supported, False otherwise
+        """
+        # Default to True for most modern terminals
+        # Could be enhanced with platform-specific checks if needed
+        return True

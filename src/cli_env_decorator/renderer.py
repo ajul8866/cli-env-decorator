@@ -1,145 +1,229 @@
-"""Rendering logic for the CLI environment decorator."""
-import logging
-from typing import Any, Dict, List, Optional, Tuple
+"""Renders environment variables for display in the terminal."""
 
-from .config import DisplayConfig
-from .environment import Environment
-from .exceptions import RenderError
-from .terminal import (
-    colorize,
-    get_terminal_width,
-    strip_ansi_codes,
-    truncate,
-)
+import math
+from typing import Dict, List, Tuple, Optional
 
-logger = logging.getLogger(__name__)
+from cli_env_decorator.config import Config
+from cli_env_decorator.core import EnvironmentManager
+from cli_env_decorator.formatter import FormatterFactory
+from cli_env_decorator.terminal import TerminalController
+from cli_env_decorator.exceptions import RenderingError, ConfigurationError
 
 
-class TextSegment:
-    """A segment of text with optional color styling."""
-
-    __slots__ = ("text", "color")
-
-    def __init__(self, text: str, color: Optional[str] = None):
-        """
-        Initialize a text segment.
-
+class Renderer:
+    """Renders environment variables into a formatted string for display."""
+    
+    def __init__(self, config: Config):
+        """Initialize the renderer with configuration.
+        
         Args:
-            text: The text content.
-            color: The color name to apply to the text.
-        """
-        self.text = text
-        self.color = color
-
-    def render(self) -> str:
-        """
-        Render the segment with its color applied.
-
-        Returns:
-            The rendered text string.
-        """
-        return colorize(self.text, self.color) if self.color else self.text
-
-    def length(self) -> int:
-        """
-        Get the display length of the segment's text.
-
-        Returns:
-            The number of visible characters.
-        """
-        return len(strip_ansi_codes(self.render()))
-
-
-class DecoratorRenderer:
-    """Renders the environment decoration based on configuration."""
-
-    def __init__(self, config: DisplayConfig, env: Environment):
-        """
-        Initialize the renderer.
-
-        Args:
-            config: The display configuration.
-            env: The environment object containing variables.
+            config: Configuration instance
         """
         self.config = config
-        self.env = env
-
+        self.formatter = FormatterFactory.create(config.format)
+        self.env_manager = EnvironmentManager(config)
+    
     def render(self) -> str:
-        """
-        Render the complete decoration string.
-
+        """Render the environment variables according to configuration.
+        
         Returns:
-            The formatted decoration string.
-
+            Formatted string containing environment variables
+            
         Raises:
-            RenderError: If rendering fails for any reason.
+            RenderingError: If rendering fails
+            ConfigurationError: If configuration is invalid
         """
         try:
-            logger.debug("Starting decoration rendering.")
-            variables = self._get_filtered_variables()
-            logger.debug(f"Found {len(variables)} variables to display.")
-
-            if not variables:
-                logger.debug("No variables to display, returning empty string.")
+            if not self.config.enabled:
                 return ""
-
-            term_width = get_terminal_width()
-            logger.debug(f"Terminal width determined as: {term_width}")
-
-            max_content_width = term_width - self._get_total_padding()
-            pairs = self._format_variable_pairs(variables)
-            content = self.config.separator.join(pairs)
-
-            logger.debug(f"Formatted content (pre-truncation): '{content}'")
-            content = truncate(content, max_content_width, self.config.ellipsis)
-            logger.debug(f"Formatted content (post-truncation): '{content}'")
-
-            return self._wrap_with_padding(content, term_width)
-
+            
+            # Get filtered environment variables
+            env_vars = self.env_manager.get_filtered_env_vars()
+            
+            if not env_vars:
+                return ""
+            
+            # Get terminal dimensions
+            try:
+                columns, _ = TerminalController.get_size()
+            except Exception:
+                columns = self.config.max_width or 80
+            
+            # Limit maximum width
+            max_width = min(columns, self.config.max_width or columns)
+            
+            # Format the variables
+            return self._format_variables(env_vars, max_width)
         except Exception as e:
-            logger.error(f"Error during rendering: {e}")
-            raise RenderError(f"Failed to render decoration: {e}") from e
-
-    def _get_filtered_variables(self) -> Dict[str, Any]:
-        """Get variables from the environment based on the display config."""
-        if self.config.keys:
-            return {k: self.env.get(k) for k in self.config.keys if self.env.has(k)}
-        return self.env.to_dict()
-
-    def _format_variable_pairs(self, variables: Dict[str, Any]) -> List[str]:
-        """
-        Format key-value pairs into string representations.
-
+            if isinstance(e, (RenderingError, ConfigurationError)):
+                raise
+            raise RenderingError(f"Failed to render environment: {e}")
+    
+    def _format_variables(self, env_vars: Dict[str, str], max_width: int) -> str:
+        """Format the environment variables into lines.
+        
         Args:
-            variables: The variables to format.
-
+            env_vars: Dictionary of environment variables
+            max_width: Maximum width for each line
+            
         Returns:
-            A list of formatted "key=value" strings.
+            Formatted string
         """
-        pairs = []
-        for key, value in variables.items():
-            if value is None:
-                value_str = ""
+        lines = []
+        
+        # Group variables by prefix if configured
+        if self.config.group_by_prefix:
+            grouped = self._group_by_prefix(env_vars)
+        else:
+            grouped = {'': env_vars}
+        
+        # Process each group
+        for group_name, vars in grouped.items():
+            if not vars:
+                continue
+            
+            # Add group name if it exists
+            if group_name:
+                group_line = self.formatter.format_group(group_name)
+                lines.append(group_line)
+            
+            # Format variables in this group
+            group_lines = self._format_variable_group(vars, max_width)
+            lines.extend(group_lines)
+        
+        return '\n'.join(lines)
+    
+    def _group_by_prefix(self, env_vars: Dict[str, str]) -> Dict[str, Dict[str, str]]:
+        """Group variables by common prefix.
+        
+        Args:
+            env_vars: Dictionary of environment variables
+            
+        Returns:
+            Dictionary of grouped variables
+        """
+        grouped = {}
+        
+        for key, value in env_vars.items():
+            # Find the prefix before the first colon
+            if ':' in key:
+                prefix = key.split(':', 1)[0]
+                suffix = key.split(':', 1)[1]
+            
+                # Handle .NET style grouping (ConnectionStrings:Default)
+                if '__' in suffix:
+                    sub_prefix = suffix.split('__', 1)[0]
+                    sub_key = suffix.split('__', 1)[1]
+                    full_prefix = f"{prefix}:{sub_prefix}"
+                else:
+                    full_prefix = prefix
+                    sub_key = suffix
+                
+                if full_prefix not in grouped:
+                    grouped[full_prefix] = {}
+                
+                grouped[full_prefix][sub_key] = value
             else:
-                value_str = str(value)
-            pairs.append(f"{key}={value_str}")
-        return pairs
-
-    def _wrap_with_padding(self, content: str, width: int) -> str:
-        """
-        Wrap the content with padding and alignment.
-
+                # No prefix, put in empty group
+                if '' not in grouped:
+                    grouped[''] = {}
+                
+                grouped[''][key] = value
+        
+        return grouped
+    
+    def _format_variable_group(self, vars: Dict[str, str], max_width: int) -> List[str]:
+        """Format a group of variables into lines.
+        
         Args:
-            content: The main content string.
-            width: The full terminal width.
-
+            vars: Dictionary of variables to format
+            max_width: Maximum width for each line
+            
         Returns:
-            The final padded decoration string.
+            List of formatted lines
         """
-        padding = " " * self.config.padding
-        padded_content = f"{padding}{content}{padding}"
-        return padded_content.center(width)
-
-    def _get_total_padding(self) -> int:
-        """Calculate the total horizontal padding."""
-        return self.config.padding * 2
+        lines = []
+        
+        # Calculate column layout
+        if self.config.column_layout:
+            lines.extend(self._format_columns(vars, max_width))
+        else:
+            # One variable per line
+            for key, value in vars.items():
+                formatted = self.formatter.format_variable(key, value)
+                if len(formatted) > max_width:
+                    # Truncate if too long
+                    formatted = formatted[:max_width - 3] + '...'
+                lines.append(formatted)
+        
+        return lines
+    
+    def _format_columns(self, vars: Dict[str, str], max_width: int) -> List[str]:
+        """Format variables in columns.
+        
+        Args:
+            vars: Dictionary of variables to format
+            max_width: Maximum width for each line
+            
+        Returns:
+            List of formatted lines
+        """
+        lines = []
+        
+        # Calculate optimal number of columns
+        items = list(vars.items())
+        if not items:
+            return lines
+        
+        # Find the best column count
+        max_key_width = max(len(key) for key, _ in items)
+        separator_width = len(self.config.column_separator)
+        min_item_width = max_key_width + separator_width + 10  # Minimum value width
+        
+        # Calculate number of columns that fits
+        num_columns = max(1, min(self.config.max_columns, max_width // (min_item_width + 2)))
+        
+        # Group items by rows
+        rows = math.ceil(len(items) / num_columns)
+        
+        # Calculate column widths
+        col_widths = [0] * num_columns
+        for i in range(num_columns):
+            col_items = items[i * rows:(i + 1) * rows] if i < num_columns - 1 else items[i * rows:]
+            if col_items:
+                col_widths[i] = max(len(key) for key, _ in col_items) + separator_width + 3
+        
+        # Format each row
+        for row in range(rows):
+            row_items = []
+            for col in range(num_columns):
+                idx = col * rows + row
+                if idx < len(items):
+                    key, value = items[idx]
+                    col_width = col_widths[col] if col < num_columns - 1 else 0
+                    formatted = self.formatter.format_variable(key, value, col_width)
+                    row_items.append(formatted)
+            
+            if row_items:
+                lines.append(''.join(row_items))
+        
+        return lines
+    
+    def preview(self, max_width: Optional[int] = None) -> str:
+        """Preview the rendered output with optional width override.
+        
+        Args:
+            max_width: Optional width override
+            
+        Returns:
+            Preview of rendered output
+        """
+        if max_width:
+            original_max_width = self.config.max_width
+            self.config.max_width = max_width
+            try:
+                return self.render()
+            finally:
+                self.config.max_width = original_max_width
+        else:
+            return self.render()

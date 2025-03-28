@@ -1,60 +1,235 @@
-from typing import List, Optional, Dict, Any
+"""Provides the main decorator functionality for displaying environment variables."""
 
-from cli_env_decorator.config import DecoratorConfig, DisplayItem
-from cli_env_decorator.environment import EnvironmentProvider
-from cli_env_decorator.renderer import Renderer, DisplaySegment
-from cli_env_decorator.terminal import TerminalInterface
-from cli_env_decorator.exceptions import ConfigurationError
+import os
+import sys
+import atexit
+from typing import Optional, Callable, Dict, Any, List, Union
+from functools import wraps
+from contextlib import contextmanager
+
+from cli_env_decorator.config import Config
+from cli_env_decorator.core import EnvironmentManager
+from cli_env_decorator.renderer import Renderer
+from cli_env_decorator.terminal import TerminalController
+from cli_env_decorator.exceptions import ConfigurationError, RenderingError
+from cli_env_decorator.io import IOManager
 
 
-class EnvironmentDecorator:
-    """Coordinates decoration of the terminal with environment information."""
-
-    def __init__(self, config: DecoratorConfig, env_provider: EnvironmentProvider,
-                 terminal: Optional[TerminalInterface] = None):
-        self.config = config
-        self.env_provider = env_provider
-        self.terminal = terminal or TerminalInterface()
-        self.renderer = Renderer()
-
-    def _prepare_data(self) -> Dict[str, str]:
-        """Prepare and validate data for rendering."""
-        if not self.config.items:
-            raise ConfigurationError("No display items configured")
-
-        # Fetch all required values from the environment
-        prepared_data = {}
-        for item in self.config.items:
-            try:
-                value = self.env_provider.get(item.key)
-                if value is None:
-                    raise ConfigurationError(f"Environment variable '{item.key}' not found or is null")
-                prepared_data[item.display_key or item.key] = value
-            except Exception as e:
-                raise ConfigurationError(f"Failed to fetch value for key '{item.key}': {e}")
+class Decorator:
+    """Main class for decorating terminal output with environment variables."""
+    
+    def __init__(self, config: Optional[Union[str, Config]] = None):
+        """Initialize the decorator.
         
-        return prepared_data
-
-    def _render(self, data: Dict[str, str]) -> List[DisplaySegment]:
-        """Render the data into display segments."""
+        Args:
+            config: Configuration file path or Config instance
+        """
         try:
-            # Use the configured format string if available
-            if self.config.format_string:
-                return self.renderer.render_from_template(self.config.format_string, data)
-            # Otherwise, render the configured items
-            return self.renderer.render_items(self.config.items, data)
+            if isinstance(config, str):
+                self.config = Config.from_file(config)
+            elif config is None:
+                self.config = Config()
+            else:
+                self.config = config
+            
+            self.env_manager = EnvironmentManager(self.config)
+            self.renderer = Renderer(self.config)
+            self.io_manager = IOManager()
+            self._registered = False
+            self._display_active = False
         except Exception as e:
-            raise ConfigurationError(f"Failed to render display: {e}")
-
+            raise ConfigurationError(f"Failed to initialize decorator: {e}")
+    
+    def _register_cleanup(self) -> None:
+        """Register cleanup function to be called at exit."""
+        if not self._registered:
+            atexit.register(self.cleanup)
+            self._registered = True
+    
     def display(self) -> None:
-        """Fetch, render, and display the environment decoration."""
+        """Display the environment variables in the terminal."""
+        if self._display_active:
+            return
+            
         try:
-            data = self._prepare_data()
-            segments = self._render(data)
-            self.terminal.display(segments, prefix=self.config.prefix)
-        except ConfigurationError as e:
-            # Config errors are user errors, print to stderr without decoration
-            print(f"cli-env-decorator error: {e}", file=self.terminal.stream)
+            # Hide cursor temporarily
+            TerminalController.hide_cursor()
+            
+            # Move cursor to bottom and render
+            columns, rows = TerminalController.get_size()
+            content = self.renderer.render()
+            
+            # Move cursor to the bottom of the terminal
+            terminal_height = rows
+            print('\033[{};0H'.format(terminal_height), end='')
+            
+            # Clear the lines we'll use
+            for _ in range(len(content.split('\n'))):
+                TerminalController.clear_line()
+                print('\033[1B', end='')
+            
+            # Move back up and print the content
+            for _ in range(len(content.split('\n'))):
+                print('\033[1A', end='')
+            
+            print(content, end='', flush=True)
+            
+            # Move cursor back to where it was
+            current_line = rows - len(content.split('\n'))
+            print('\033[{};0H'.format(current_line), end='', flush=True)
+            
+            self._display_active = True
+            self._register_cleanup()
         except Exception as e:
-            # Unexpected errors
-            print(f"cli-env-decorator: An unexpected error occurred: {e}", file=self.terminal.stream)
+            # Make sure cursor is visible even if display fails
+            TerminalController.show_cursor()
+            raise RenderingError(f"Failed to display environment: {e}")
+    
+    def cleanup(self) -> None:
+        """Clean up the display and restore terminal state."""
+        if not self._display_active:
+            return
+            
+        try:
+            # Clear the decoration area
+            columns, rows = TerminalController.get_size()
+            content = self.renderer.render()
+            line_count = len(content.split('\n'))
+            
+            # Move to the bottom and clear lines
+            print('\033[{};0H'.format(rows), end='')
+            for _ in range(line_count):
+                TerminalController.clear_line()
+                print('\033[1A', end='')
+            TerminalController.clear_line()
+            
+            # Show cursor again
+            TerminalController.show_cursor()
+            
+            self._display_active = False
+        except Exception:
+            # Ensure cursor is visible even if cleanup fails
+            try:
+                TerminalController.show_cursor()
+            except Exception:
+                pass
+    
+    def update(self, env_vars: Optional[Dict[str, str]] = None, config: Optional[Config] = None) -> None:
+        """Update environment variables or configuration and refresh display.
+        
+        Args:
+            env_vars: New environment variables to use
+            config: New configuration to use
+        """
+        try:
+            needs_refresh = False
+            
+            if env_vars is not None:
+                self.env_manager.update_env_vars(env_vars)
+                needs_refresh = True
+            
+            if config is not None:
+                self.config = config
+                self.renderer = Renderer(self.config)
+                self.env_manager.config = config
+                needs_refresh = True
+            
+            if needs_refresh and self._display_active:
+                self.cleanup()
+                self.display()
+        except Exception as e:
+            raise RenderingError(f"Failed to update display: {e}")
+    
+    @contextmanager
+    def decorate(self):
+        """Context manager for temporarily displaying decoration.
+        
+        Yields:
+            None
+        """
+        try:
+            self.display()
+            yield
+        finally:
+            self.cleanup()
+    
+    def __call__(self, func: Callable) -> Callable:
+        """Decorator function for wrapping other functions.
+        
+        Args:
+            func: Function to wrap
+            
+        Returns:
+            Wrapped function
+        """
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            try:
+                self.display()
+                result = func(*args, **kwargs)
+                return result
+            finally:
+                self.cleanup()
+        
+        return wrapper
+
+
+# Global decorator instance for easy use
+_global_decorator: Optional[Decorator] = None
+
+
+def initialize_decorator(config: Optional[Union[str, Config]] = None) -> Decorator:
+    """Initialize the global decorator instance.
+    
+    Args:
+        config: Configuration for the decorator
+        
+    Returns:
+        The initialized decorator instance
+    """
+    global _global_decorator
+    _global_decorator = Decorator(config)
+    return _global_decorator
+
+
+def get_decorator() -> Decorator:
+    """Get the global decorator instance, initializing if needed.
+    
+    Returns:
+        The global decorator instance
+        
+    Raises:
+        ConfigurationError: If decorator is not initialized
+    """
+    global _global_decorator
+    if _global_decorator is None:
+        _global_decorator = Decorator()
+    return _global_decorator
+
+
+def display_environment() -> None:
+    """Display environment variables using the global decorator."""
+    get_decorator().display()
+
+
+def cleanup_environment() -> None:
+    """Clean up the environment display using the global decorator."""
+    global _global_decorator
+    if _global_decorator is not None:
+        _global_decorator.cleanup()
+
+
+def with_env_decoration(config: Optional[Union[str, Config]] = None):
+    """Decorator function for functions that want to show environment variables.
+    
+    Args:
+        config: Configuration for the decorator
+        
+    Returns:
+        Decorator function
+    """
+    def decorator(func: Callable) -> Callable:
+        decorator_instance = Decorator(config)
+        return decorator_instance(func)
+    
+    return decorator
