@@ -1,177 +1,248 @@
-"""Configuration management for the CLI environment decorator."""
+"""Configuration management for cli-env-decorator.
+
+This module handles loading and validating configuration from various sources,
+supporting profiles and inheritance from defaults.
+"""
 
 import os
-import json
-import logging
+import sys
 from pathlib import Path
-from typing import Dict, Any, Optional, List, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
-from .exceptions import ConfigError
-from .io import resolve_path, read_text_file
+from pydantic import BaseModel, Field, validator, Extra
 
-logger = logging.getLogger(__name__)
-
-# Module-level caches for resolved paths and configs
-_RESOLVED_PATH_CACHE: Dict[str, Path] = {}
-_CONFIG_CACHE: Dict[str, Dict[str, Any]] = {}
+from .defaults import DEFAULT_PROFILE_NAME
+from .exceptions import ConfigError, FileError
+from .io import read_toml, read_yaml, read_json, find_config_file
 
 
-def clear_caches() -> None:
-    """Clear all module-level caches. Useful for tests or reinitialization."""
-    global _RESOLVED_PATH_CACHE, _CONFIG_CACHE
-    _RESOLVED_PATH_CACHE.clear()
-    _CONFIG_CACHE.clear()
+class DisplayConfig(BaseModel):
+    """Configuration for how environment variables are displayed."""
+
+    show_keys: bool = True
+    max_key_width: int = 30
+    max_value_width: int = 50
+    truncate_value: bool = True
+    sort_by: str = "key"
+    group_separator: str = "."
+
+    class Config:
+        extra = Extra.forbid
+
+    @validator("sort_by")
+    def validate_sort_by(cls, v):
+        if v not in ["key", "value", "group"]:
+            raise ValueError(f"sort_by must be one of 'key', 'value', 'group', got '{v}'")
+        return v
 
 
-def find_config_path(
-    start_path: Optional[Union[str, Path]] = None,
-    config_name: str = ".env-decorator.json",
-    search_upwards: bool = True,
-    cache_key: Optional[str] = None,
-) -> Optional[Path]:
-    """Find the configuration file path."""
-    if cache_key and cache_key in _RESOLVED_PATH_CACHE:
-        return _RESOLVED_PATH_CACHE[cache_key]
+class ProfileConfig(BaseModel):
+    """Configuration for a specific profile, including sources and display settings."""
 
-    path = resolve_path(start_path) if start_path else Path.cwd()
-    current_dir = path if path.is_dir() else path.parent
+    sources: List[Union[str, Dict[str, Any]]] = Field(default_factory=list)
+    variables: List[str] = Field(default_factory=list)
+    display: Optional[DisplayConfig] = None
+    
+    class Config:
+        extra = Extra.forbid
 
-    # Search in current directory first
-    config_file = current_dir / config_name
-    if config_file.is_file():
-        if cache_key:
-            _RESOLVED_PATH_CACHE[cache_key] = config_file
-        return config_file
+    @validator("sources", pre=True, always=True)
+    def validate_sources(cls, v, values):
+        if isinstance(v, str):
+            return [v]
+        if not isinstance(v, list):
+            raise ValueError("sources must be a list of strings or dicts")
+        return v
 
-    if not search_upwards:
-        return None
 
-    # Search upwards
-    while current_dir != current_dir.parent:
-        config_file = current_dir / config_name
-        if config_file.is_file():
-            if cache_key:
-                _RESOLVED_PATH_CACHE[cache_key] = config_file
+class MainConfig(BaseModel):
+    """Main configuration object, potentially containing multiple profiles."""
+
+    profiles: Dict[str, ProfileConfig] = Field(default_factory=dict)
+    default_profile: str = DEFAULT_PROFILE_NAME
+    display: DisplayConfig = Field(default_factory=DisplayConfig)
+
+    class Config:
+        extra = Extra.forbid
+
+    @validator("default_profile")
+    def validate_default_profile(cls, v, values):
+        profiles = values.get("profiles", {})
+        if v and v not in profiles:
+            raise ValueError(
+                f"default_profile '{v}' is not defined in profiles"
+            )
+        return v
+
+    def get_profile(self, name: Optional[str] = None) -> ProfileConfig:
+        """Get a profile configuration by name, falling back to default."""
+        profile_name = name or self.default_profile
+        if profile_name not in self.profiles:
+            raise ConfigError(f"Profile '{profile_name}' not found")
+        return self.profiles[profile_name]
+
+
+class ConfigLoader:
+    """Handles loading configuration from files and environment variables."""
+
+    def __init__(self, project_root: Optional[Path] = None):
+        self.project_root = project_root or Path.cwd()
+        self._config: Optional[MainConfig] = None
+        self._config_file_path: Optional[Path] = None
+
+    def load(
+        self,
+        config_path: Optional[Union[str, Path]] = None,
+        profile: Optional[str] = None,
+    ) -> Tuple[MainConfig, str]:
+        """Load configuration from file, respecting inheritance.
+
+        Args:
+            config_path: Optional path to a specific config file.
+            profile: The profile to use.
+
+        Returns:
+            A tuple of (MainConfig, effective_profile_name).
+        """
+        # Find and parse the configuration file
+        self._config_file_path = self._find_config_file(config_path)
+        config_data = self._load_config_data(self._config_file_path)
+        
+        # Parse the configuration
+        self._config = self._parse_config(config_data)
+        
+        # Determine effective profile
+        effective_profile = profile or self._config.default_profile or DEFAULT_PROFILE_NAME
+        
+        # Apply inheritance recursively if needed
+        self._apply_inheritance(self._config, effective_profile)
+        
+        # Validate the effective profile exists
+        if effective_profile not in self._config.profiles:
+            raise ConfigError(f"Profile '{effective_profile}' not found in configuration")
+            
+        return self._config, effective_profile
+
+    def _find_config_file(self, config_path: Optional[Union[str, Path]]) -> Path:
+        """Find the configuration file, searching from project root upwards."""
+        if config_path:
+            path = Path(config_path)
+            if not path.is_absolute():
+                path = self.project_root / path
+            if not path.is_file():
+                raise FileError(f"Configuration file not found at: {path}")
+            return path
+        
+        # Search for common config file names
+        config_file = find_config_file(self.project_root)
+        if config_file:
             return config_file
-        current_dir = current_dir.parent
-
-    return None
-
-
-def load_config(
-    config_path: Optional[Union[str, Path]] = None,
-    config_name: str = ".env-decorator.json",
-    use_cache: bool = True,
-    cache_key: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Load configuration from file with caching."""
-    # Use cache if available
-    if use_cache and cache_key and cache_key in _CONFIG_CACHE:
-        return _CONFIG_CACHE[cache_key]
-
-    # Find the config file if not provided
-    if config_path is None:
-        config_path = find_config_path(config_name=config_name, cache_key=cache_key)
-        if config_path is None:
-            # Return empty config if no file found
-            config_data = {}
-            if use_cache and cache_key:
-                _CONFIG_CACHE[cache_key] = config_data
-            return config_data
-
-    # Load and parse the config file
-    try:
-        config_content = read_text_file(config_path)
-        config_data = json.loads(config_content)
-
-        # Cache the result
-        if use_cache and cache_key:
-            _CONFIG_CACHE[cache_key] = config_data
-
-        return config_data
-
-    except Exception as e:
-        raise ConfigError(f"Failed to load config from {config_path}: {e}")
-
-
-def get_config_value(
-    config: Dict[str, Any],
-    key: str,
-    default: Any = None,
-    value_type: Optional[type] = None,
-) -> Any:
-    """Get a configuration value with type checking and default fallback."""
-    if key not in config:
-        return default
-
-    value = config[key]
-
-    # Type checking if specified
-    if value_type is not None and not isinstance(value, value_type):
-        logger.warning(
-            f"Config value '{key}' expected type {value_type.__name__}, "
-            f"got {type(value).__name__}. Using default."
+            
+        raise ConfigError(
+            "No configuration file found. Please create a .env-decorator.toml, .env-decorator.yaml, or .env-decorator.json file."
         )
-        return default
 
-    return value
-
-
-def get_env_file_paths(
-    config: Dict[str, Any], base_dir: Optional[Path] = None
-) -> List[Path]:
-    """Get environment file paths from config."""
-    env_files = get_config_value(config, "env_files", default=[".env"], value_type=list)
-    if not isinstance(env_files, list):
-        logger.warning("env_files should be a list, using default ['.env']")
-        env_files = [".env"]
-
-    paths = []
-    for env_file in env_files:
-        path = resolve_path(env_file, base_dir)
-        if path and path.is_file():
-            paths.append(path)
-        else:
-            logger.debug(f"Environment file not found: {path}")
-
-    return paths
-
-
-def get_display_variables(config: Dict[str, Any]) -> Dict[str, str]:
-    """Get variables to display from config with grouping support."""
-    display_vars = get_config_value(config, "display", default={}, value_type=dict)
-
-    # Handle .NET style grouping (e.g., "ConnectionStrings:DefaultConnection")
-    processed_vars = {}
-    for key, display_name in display_vars.items():
-        if ":" in key:
-            # Convert .NET style grouping to nested dictionary lookup
-            parts = key.split(":")
-            if len(parts) == 2:
-                processed_vars[key] = display_name
+    def _load_config_data(self, config_path: Path) -> Dict[str, Any]:
+        """Load configuration data from the given path."""
+        try:
+            if config_path.suffix.lower() == ".toml":
+                return read_toml(config_path)
+            elif config_path.suffix.lower() in [".yaml", ".yml"]:
+                return read_yaml(config_path)
+            elif config_path.suffix.lower() == ".json":
+                return read_json(config_path)
             else:
-                logger.warning(
-                    f"Unsupported grouping format in config key '{key}', using as-is"
-                )
-                processed_vars[key] = display_name
-        else:
-            processed_vars[key] = display_name
+                raise ConfigError(f"Unsupported configuration file format: {config_path.suffix}")
+        except Exception as e:
+            raise ConfigError(f"Failed to read configuration from {config_path}: {e}") from e
 
-    return processed_vars
+    def _parse_config(self, config_data: Dict[str, Any]) -> MainConfig:
+        """Parse the configuration data into a MainConfig object."""
+        try:
+            return MainConfig(**config_data)
+        except Exception as e:
+            raise ConfigError(f"Invalid configuration format: {e}") from e
+    
+    def _apply_inheritance(self, config: MainConfig, profile_name: str):
+        """Recursively resolve profile inheritance.
+        
+        A profile can specify an `extends` key with the name of a parent profile.
+        This method resolves these references by merging parent config into child config.
+        """
+        profiles_to_resolve = set()
+        if profile_name not in config.profiles:
+            return
+            
+        self._collect_inheritance_chain(config, profile_name, profiles_to_resolve)
+        
+        # Resolve profiles in reverse order (parents before children)
+        for p_name in sorted(profiles_to_resolve, reverse=True):
+            self._resolve_single_inheritance(config, p_name)
+    
+    def _collect_inheritance_chain(self, config: MainConfig, profile_name: str, visited: Set[str]):
+        """Recursively collect all profiles in the inheritance chain."""
+        if profile_name in visited or profile_name not in config.profiles:
+            return
+            
+        visited.add(profile_name)
+        profile_data = config.profiles[profile_name]
+        
+        # Check if this profile extends another
+        parent_name = getattr(profile_data, 'extends', None)
+        if parent_name:
+            if parent_name not in config.profiles:
+                raise ConfigError(f"Profile '{profile_name}' extends unknown profile '{parent_name}'")
+            self._collect_inheritance_chain(config, parent_name, visited)
+    
+    def _resolve_single_inheritance(self, config: MainConfig, profile_name: str):
+        """Resolve inheritance for a single profile by merging parent settings."""
+        if profile_name not in config.profiles:
+            return
+            
+        current_profile = config.profiles[profile_name]
+        parent_name = getattr(current_profile, 'extends', None)
+        
+        if not parent_name or parent_name not in config.profiles:
+            return
+            
+        parent_profile = config.profiles[parent_name]
+        
+        # Start with parent config
+        merged_sources = list(parent_profile.sources)
+        merged_variables = list(parent_profile.variables)
+        merged_display = parent_profile.display or config.display
+        
+        # Override with child config
+        if current_profile.sources:
+            merged_sources = current_profile.sources
+        if current_profile.variables:
+            merged_variables = current_profile.variables
+        if current_profile.display:
+            # Merge display config dicts
+            merged_display_dict = merged_display.dict()
+            merged_display_dict.update(current_profile.display.dict(exclude_unset=True))
+            merged_display = DisplayConfig(**merged_display_dict)
+            
+        # Update the profile with merged data
+        updated_profile_data = current_profile.dict()
+        updated_profile_data['sources'] = merged_sources
+        updated_profile_data['variables'] = merged_variables
+        updated_profile_data['display'] = merged_display
+        
+        # Remove the 'extends' key to prevent infinite recursion
+        if 'extends' in updated_profile_data:
+            del updated_profile_data['extends']
+        
+        config.profiles[profile_name] = ProfileConfig(**updated_profile_data)
 
+    @property
+    def config(self) -> MainConfig:
+        """Get the loaded configuration."""
+        if self._config is None:
+            raise ConfigError("Configuration not loaded. Call load() first.")
+        return self._config
 
-def get_format_options(config: Dict[str, Any]) -> Dict[str, Any]:
-    """Get formatting options from config."""
-    format_config = get_config_value(config, "format", default={}, value_type=dict)
-
-    return {
-        "style": get_config_value(
-            format_config, "style", default="bg:#ansiblue fg:#ansigray"
-        ),
-        "padding": get_config_value(format_config, "padding", default="  "),
-        "separator": get_config_value(format_config, "separator", default=" | "),
-        "prefix": get_config_value(format_config, "prefix", default=""),
-        "suffix": get_config_value(format_config, "suffix", default=""),
-        "max_width": get_config_value(format_config, "max_width", default=120),
-        "truncate": get_config_value(format_config, "truncate", default="...")
-    }
+    @property
+    def config_file_path(self) -> Optional[Path]:
+        """Get the path to the configuration file that was loaded."""
+        return self._config_file_path
