@@ -1,248 +1,268 @@
-"""Configuration management for cli-env-decorator.
-
-This module handles loading and validating configuration from various sources,
-supporting profiles and inheritance from defaults.
-"""
+"""Configuration management for CLI Environment Decorator."""
 
 import os
-import sys
+import json
+import yaml
+from typing import Dict, Any, Optional, List
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
-
-from pydantic import BaseModel, Field, validator, Extra
-
-from .defaults import DEFAULT_PROFILE_NAME
-from .exceptions import ConfigError, FileError
-from .io import read_toml, read_yaml, read_json, find_config_file
+from .exceptions import ConfigError, ConfigFileNotFoundError
+from .environment import EnvironmentManager
+from .defaults import DEFAULT_CONFIG, BANNER_DEFAULTS
 
 
-class DisplayConfig(BaseModel):
-    """Configuration for how environment variables are displayed."""
-
-    show_keys: bool = True
-    max_key_width: int = 30
-    max_value_width: int = 50
-    truncate_value: bool = True
-    sort_by: str = "key"
-    group_separator: str = "."
-
-    class Config:
-        extra = Extra.forbid
-
-    @validator("sort_by")
-    def validate_sort_by(cls, v):
-        if v not in ["key", "value", "group"]:
-            raise ValueError(f"sort_by must be one of 'key', 'value', 'group', got '{v}'")
-        return v
-
-
-class ProfileConfig(BaseModel):
-    """Configuration for a specific profile, including sources and display settings."""
-
-    sources: List[Union[str, Dict[str, Any]]] = Field(default_factory=list)
-    variables: List[str] = Field(default_factory=list)
-    display: Optional[DisplayConfig] = None
+class Config:
+    """Configuration management class.
     
-    class Config:
-        extra = Extra.forbid
+    Handles loading and accessing configuration from files,
+    environment variables, and defaults.
+    """
 
-    @validator("sources", pre=True, always=True)
-    def validate_sources(cls, v, values):
-        if isinstance(v, str):
-            return [v]
-        if not isinstance(v, list):
-            raise ValueError("sources must be a list of strings or dicts")
-        return v
-
-
-class MainConfig(BaseModel):
-    """Main configuration object, potentially containing multiple profiles."""
-
-    profiles: Dict[str, ProfileConfig] = Field(default_factory=dict)
-    default_profile: str = DEFAULT_PROFILE_NAME
-    display: DisplayConfig = Field(default_factory=DisplayConfig)
-
-    class Config:
-        extra = Extra.forbid
-
-    @validator("default_profile")
-    def validate_default_profile(cls, v, values):
-        profiles = values.get("profiles", {})
-        if v and v not in profiles:
-            raise ValueError(
-                f"default_profile '{v}' is not defined in profiles"
-            )
-        return v
-
-    def get_profile(self, name: Optional[str] = None) -> ProfileConfig:
-        """Get a profile configuration by name, falling back to default."""
-        profile_name = name or self.default_profile
-        if profile_name not in self.profiles:
-            raise ConfigError(f"Profile '{profile_name}' not found")
-        return self.profiles[profile_name]
-
-
-class ConfigLoader:
-    """Handles loading configuration from files and environment variables."""
-
-    def __init__(self, project_root: Optional[Path] = None):
-        self.project_root = project_root or Path.cwd()
-        self._config: Optional[MainConfig] = None
-        self._config_file_path: Optional[Path] = None
-
-    def load(
-        self,
-        config_path: Optional[Union[str, Path]] = None,
-        profile: Optional[str] = None,
-    ) -> Tuple[MainConfig, str]:
-        """Load configuration from file, respecting inheritance.
-
+    def __init__(self, config_path: Optional[str] = None, env_manager: Optional[EnvironmentManager] = None):
+        """Initialize configuration.
+        
         Args:
-            config_path: Optional path to a specific config file.
-            profile: The profile to use.
-
-        Returns:
-            A tuple of (MainConfig, effective_profile_name).
+            config_path: Path to configuration file (optional)
+            env_manager: Environment manager instance (optional)
         """
-        # Find and parse the configuration file
-        self._config_file_path = self._find_config_file(config_path)
-        config_data = self._load_config_data(self._config_file_path)
+        self.env_manager = env_manager or EnvironmentManager()
+        self._config = DEFAULT_CONFIG.copy()
+        self._banner_config = BANNER_DEFAULTS.copy()
         
-        # Parse the configuration
-        self._config = self._parse_config(config_data)
-        
-        # Determine effective profile
-        effective_profile = profile or self._config.default_profile or DEFAULT_PROFILE_NAME
-        
-        # Apply inheritance recursively if needed
-        self._apply_inheritance(self._config, effective_profile)
-        
-        # Validate the effective profile exists
-        if effective_profile not in self._config.profiles:
-            raise ConfigError(f"Profile '{effective_profile}' not found in configuration")
-            
-        return self._config, effective_profile
-
-    def _find_config_file(self, config_path: Optional[Union[str, Path]]) -> Path:
-        """Find the configuration file, searching from project root upwards."""
         if config_path:
-            path = Path(config_path)
-            if not path.is_absolute():
-                path = self.project_root / path
-            if not path.is_file():
-                raise FileError(f"Configuration file not found at: {path}")
-            return path
+            self._load_from_file(config_path)
         
-        # Search for common config file names
-        config_file = find_config_file(self.project_root)
-        if config_file:
-            return config_file
+        self._load_from_environment()
+        self._validate_config()
+
+    def _load_from_file(self, config_path: str) -> None:
+        """Load configuration from a file.
+        
+        Args:
+            config_path: Path to configuration file
             
-        raise ConfigError(
-            "No configuration file found. Please create a .env-decorator.toml, .env-decorator.yaml, or .env-decorator.json file."
-        )
-
-    def _load_config_data(self, config_path: Path) -> Dict[str, Any]:
-        """Load configuration data from the given path."""
-        try:
-            if config_path.suffix.lower() == ".toml":
-                return read_toml(config_path)
-            elif config_path.suffix.lower() in [".yaml", ".yml"]:
-                return read_yaml(config_path)
-            elif config_path.suffix.lower() == ".json":
-                return read_json(config_path)
-            else:
-                raise ConfigError(f"Unsupported configuration file format: {config_path.suffix}")
-        except Exception as e:
-            raise ConfigError(f"Failed to read configuration from {config_path}: {e}") from e
-
-    def _parse_config(self, config_data: Dict[str, Any]) -> MainConfig:
-        """Parse the configuration data into a MainConfig object."""
-        try:
-            return MainConfig(**config_data)
-        except Exception as e:
-            raise ConfigError(f"Invalid configuration format: {e}") from e
-    
-    def _apply_inheritance(self, config: MainConfig, profile_name: str):
-        """Recursively resolve profile inheritance.
-        
-        A profile can specify an `extends` key with the name of a parent profile.
-        This method resolves these references by merging parent config into child config.
+        Raises:
+            ConfigFileNotFoundError: If config file doesn't exist
+            ConfigError: If config file is invalid
         """
-        profiles_to_resolve = set()
-        if profile_name not in config.profiles:
-            return
+        path = Path(config_path)
+        if not path.exists():
+            raise ConfigFileNotFoundError(f"Configuration file not found: {config_path}")
+        
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                if path.suffix.lower() in ['.yml', '.yaml']:
+                    file_config = yaml.safe_load(f) or {}
+                elif path.suffix.lower() == '.json':
+                    file_config = json.load(f)
+                else:
+                    raise ConfigError(f"Unsupported config file format: {path.suffix}")
             
-        self._collect_inheritance_chain(config, profile_name, profiles_to_resolve)
-        
-        # Resolve profiles in reverse order (parents before children)
-        for p_name in sorted(profiles_to_resolve, reverse=True):
-            self._resolve_single_inheritance(config, p_name)
-    
-    def _collect_inheritance_chain(self, config: MainConfig, profile_name: str, visited: Set[str]):
-        """Recursively collect all profiles in the inheritance chain."""
-        if profile_name in visited or profile_name not in config.profiles:
-            return
+            self._config.update(file_config.get('decorator', {}))
             
-        visited.add(profile_name)
-        profile_data = config.profiles[profile_name]
-        
-        # Check if this profile extends another
-        parent_name = getattr(profile_data, 'extends', None)
-        if parent_name:
-            if parent_name not in config.profiles:
-                raise ConfigError(f"Profile '{profile_name}' extends unknown profile '{parent_name}'")
-            self._collect_inheritance_chain(config, parent_name, visited)
-    
-    def _resolve_single_inheritance(self, config: MainConfig, profile_name: str):
-        """Resolve inheritance for a single profile by merging parent settings."""
-        if profile_name not in config.profiles:
-            return
-            
-        current_profile = config.profiles[profile_name]
-        parent_name = getattr(current_profile, 'extends', None)
-        
-        if not parent_name or parent_name not in config.profiles:
-            return
-            
-        parent_profile = config.profiles[parent_name]
-        
-        # Start with parent config
-        merged_sources = list(parent_profile.sources)
-        merged_variables = list(parent_profile.variables)
-        merged_display = parent_profile.display or config.display
-        
-        # Override with child config
-        if current_profile.sources:
-            merged_sources = current_profile.sources
-        if current_profile.variables:
-            merged_variables = current_profile.variables
-        if current_profile.display:
-            # Merge display config dicts
-            merged_display_dict = merged_display.dict()
-            merged_display_dict.update(current_profile.display.dict(exclude_unset=True))
-            merged_display = DisplayConfig(**merged_display_dict)
-            
-        # Update the profile with merged data
-        updated_profile_data = current_profile.dict()
-        updated_profile_data['sources'] = merged_sources
-        updated_profile_data['variables'] = merged_variables
-        updated_profile_data['display'] = merged_display
-        
-        # Remove the 'extends' key to prevent infinite recursion
-        if 'extends' in updated_profile_data:
-            del updated_profile_data['extends']
-        
-        config.profiles[profile_name] = ProfileConfig(**updated_profile_data)
+            # Load banner configuration if present
+            if 'banner' in file_config:
+                self._banner_config.update(file_config['banner'])
+                
+        except (yaml.YAMLError, json.JSONDecodeError) as e:
+            raise ConfigError(f"Invalid configuration file format: {e}")
+        except Exception as e:
+            raise ConfigError(f"Error loading configuration file: {e}")
 
-    @property
-    def config(self) -> MainConfig:
-        """Get the loaded configuration."""
-        if self._config is None:
-            raise ConfigError("Configuration not loaded. Call load() first.")
-        return self._config
+    def _load_from_environment(self) -> None:
+        """Load configuration from environment variables."""
+        env_prefix = 'CLI_ENV_DECORATOR_'
+        banner_prefix = 'CLI_ENV_BANNER_'
+        
+        # Load main configuration from environment
+        for key, value in os.environ.items():
+            if key.startswith(env_prefix):
+                config_key = key[len(env_prefix):].lower()
+                # Convert environment variable string to appropriate type
+                if value.lower() in ('true', 'false'):
+                    self._config[config_key] = value.lower() == 'true'
+                elif value.isdigit():
+                    self._config[config_key] = int(value)
+                else:
+                    self._config[config_key] = value
+        
+        # Load banner configuration from environment
+        for key, value in os.environ.items():
+            if key.startswith(banner_prefix):
+                config_key = key[len(banner_prefix):].lower()
+                if config_key == 'enabled':
+                    self._banner_config['enabled'] = value.lower() == 'true'
+                elif config_key == 'width':
+                    self._banner_config['width'] = int(value)
+                elif config_key == 'use_variables':
+                    self._banner_config['use_variables'] = value.lower() == 'true'
+                elif config_key == 'text':
+                    self._banner_config['text'] = value
+                elif config_key == 'style':
+                    self._banner_config['style'] = value
+                elif config_key == 'color':
+                    self._banner_config['color'] = value
 
-    @property
-    def config_file_path(self) -> Optional[Path]:
-        """Get the path to the configuration file that was loaded."""
-        return self._config_file_path
+    def _validate_config(self) -> None:
+        """Validate the loaded configuration.
+        
+        Raises:
+            ConfigError: If configuration is invalid
+        """
+        # Validate required fields
+        if not self._config.get('source_file'):
+            raise ConfigError("Source file must be specified")
+        
+        # Validate source file exists
+        if not os.path.exists(self._config['source_file']):
+            raise ConfigError(f"Source file not found: {self._config['source_file']}")
+        
+        # Validate display configuration
+        if not isinstance(self._config.get('display_keys'), list):
+            raise ConfigError("Display keys must be a list")
+        
+        # Validate banner configuration
+        if self._banner_config.get('width', 0) <= 0:
+            self._banner_config['width'] = 80
+        
+        if self._banner_config.get('style') not in ['standard', 'block', 'simple']:
+            self._banner_config['style'] = 'standard'
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """Get configuration value.
+        
+        Args:
+            key: Configuration key
+            default: Default value if key not found
+            
+        Returns:
+            Configuration value
+        """
+        return self._config.get(key, default)
+
+    def get_terminal_width(self) -> int:
+        """Get terminal width for display.
+        
+        Returns:
+            Terminal width in characters
+        """
+        return self._config.get('terminal_width', 80)
+
+    def is_enabled(self) -> bool:
+        """Check if decoration is enabled.
+        
+        Returns:
+            True if decoration is enabled
+        """
+        return self._config.get('enabled', True)
+
+    def get_source_file(self) -> str:
+        """Get source file path.
+        
+        Returns:
+            Path to source file
+        """
+        return self._config.get('source_file', '')
+
+    def get_display_keys(self) -> List[str]:
+        """Get list of keys to display.
+        
+        Returns:
+            List of key names
+        """
+        return self._config.get('display_keys', [])
+
+    def get_group_separator(self) -> str:
+        """Get group separator for .NET style variables.
+        
+        Returns:
+            Separator string
+        """
+        return self._config.get('group_separator', ':')
+
+    def get_key_format(self) -> str:
+        """Get format for displaying keys.
+        
+        Returns:
+            Format string
+        """
+        return self._config.get('key_format', '{key}:')
+
+    def get_value_format(self) -> str:
+        """Get format for displaying values.
+        
+        Returns:
+            Format string
+        """
+        return self._config.get('value_format', ' {value}')
+
+    def get_separator(self) -> str:
+        """Get separator between key-value pairs.
+        
+        Returns:
+            Separator string
+        """
+        return self._config.get('separator', ' | ')
+
+    def get_color_scheme(self) -> Dict[str, str]:
+        """Get color scheme configuration.
+        
+        Returns:
+            Dictionary of color mappings
+        """
+        return self._config.get('color_scheme', {})
+
+    def is_banner_enabled(self) -> bool:
+        """Check if banner display is enabled.
+        
+        Returns:
+            True if banner is enabled
+        """
+        return self._banner_config.get('enabled', False)
+
+    def get_banner_width(self) -> int:
+        """Get banner width.
+        
+        Returns:
+            Banner width in characters
+        """
+        return self._banner_config.get('width', 80)
+
+    def get_banner_text(self) -> Optional[str]:
+        """Get banner text.
+        
+        Returns:
+            Banner text or None if not configured
+        """
+        return self._banner_config.get('text')
+
+    def get_banner_style(self) -> str:
+        """Get banner style.
+        
+        Returns:
+            Banner style ('standard', 'block', or 'simple')
+        """
+        return self._banner_config.get('style', 'standard')
+
+    def get_banner_color(self) -> Optional[str]:
+        """Get banner color.
+        
+        Returns:
+            Color name or None if no color
+        """
+        return self._banner_config.get('color')
+
+    def get_banner_use_variables(self) -> bool:
+        """Check if banner text should use variable substitution.
+        
+        Returns:
+            True if variables should be substituted
+        """
+        return self._banner_config.get('use_variables', False)
+
+    def get_banner_messages(self) -> Optional[List[str]]:
+        """Get list of random banner messages.
+        
+        Returns:
+            List of messages or None if not configured
+        """
+        return self._banner_config.get('messages')

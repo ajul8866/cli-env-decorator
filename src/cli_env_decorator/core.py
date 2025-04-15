@@ -1,162 +1,205 @@
+"""Core functionality for CLI Environment Decorator.
+
+This module contains the main decorator logic and coordination
+between different components.
+"""
+
 import os
-import signal
 import sys
-import time
-from typing import Dict, Optional, Set
-
-from .config import Configuration, Config
-from .environment import EnvironmentVariables, EnvironmentVariablesManager
-from .exceptions import CliDecoratorError, ConfigError, InvalidEnvironmentError
+from typing import Optional, Dict, Any, List
+from .config import Config
+from .environment import EnvironmentManager
+from .loader import EnvironmentLoader
+from .formatter import ColorFormatter
 from .renderer import Renderer
-from .terminal import Terminal
-from .io import clear_line
+from .io import IOManager
+from .terminal import TerminalManager
+from .banner import BannerManager
+from .exceptions import DecoratorError, EnvironmentError
 
 
-class DecoratorCore:
-    """Core logic for managing the CLI decorator lifecycle."""
+class EnvironmentDecorator:
+    """Main decorator class that coordinates environment display."""
 
-    def __init__(
-        self,
-        config: Optional[Configuration] = None,
-        terminal: Optional[Terminal] = None,
-        renderer: Optional[Renderer] = None,
-        env_manager: Optional[EnvironmentVariablesManager] = None,
-    ):
-        self._config = config or Config()
-        self._terminal = terminal or Terminal()
-        self._renderer = renderer or Renderer(self._terminal)
-        self._env_manager = env_manager or EnvironmentVariablesManager(self._config)
-        self._active_keys: Set[str] = set()
-        self._env_vars: Optional[EnvironmentVariables] = None
+    def __init__(self, config_path: Optional[str] = None, source_file: Optional[str] = None):
+        """Initialize the environment decorator.
+        
+        Args:
+            config_path: Path to configuration file
+            source_file: Path to environment file
+        """
+        # Initialize managers
+        self.env_manager = EnvironmentManager()
+        self.terminal_manager = TerminalManager()
+        self.io_manager = IOManager()
+        
+        # Initialize configuration
+        self._load_config(config_path, source_file)
+        
+        # Initialize other components
+        self.loader = EnvironmentLoader(self.config.get_source_file())
+        self.formatter = ColorFormatter(self.config.get_color_scheme())
+        self.renderer = Renderer(
+            self.config.get_key_format(),
+            self.config.get_value_format(),
+            self.config.get_separator(),
+            self.config.get_group_separator()
+        )
+        self.banner_manager = BannerManager(self.config, self.env_manager, self.io_manager, self.formatter)
+        
+        # Initialize display state
+        self._display_variables = {}
+        self._original_pdbhook = None
 
-    def start(self, env_file_path: Optional[str] = None) -> None:
-        """Initialize and start the decorator."""
+    def _load_config(self, config_path: Optional[str], source_file: Optional[str]) -> None:
+        """Load configuration with source file override if provided.
+        
+        Args:
+            config_path: Path to configuration file
+            source_file: Override source file path
+        """
+        self.config = Config(config_path, self.env_manager)
+        
+        # Override source file if provided
+        if source_file:
+            self.config._config['source_file'] = source_file
+            
+            # Validate the overridden source file
+            if not os.path.exists(source_file):
+                raise DecoratorError(f"Source file not found: {source_file}")
+
+    def load_environment(self) -> None:
+        """Load environment variables from the configured source file."""
         try:
-            self._load_environment_variables(env_file_path)
-            self._setup_signal_handlers()
-            self._display_initial_state()
-        except ConfigError as e:
-            raise CliDecoratorError(f"Configuration error: {e}") from e
-        except InvalidEnvironmentError as e:
-            raise CliDecoratorError(f"Environment loading failed: {e}") from e
-        except CliDecoratorError as e:
-            raise CliDecoratorError(f"Failed to start decorator: {e}") from e
+            env_data = self.loader.load()
+            self.env_manager.set_variables(env_data)
+            
+            # Filter variables for display
+            display_keys = self.config.get_display_keys()
+            if display_keys:
+                self._display_variables = {
+                    key: self.env_manager.get_variable(key)
+                    for key in display_keys
+                    if self.env_manager.get_variable(key) is not None
+                }
+            else:
+                # Display all loaded variables if no filter specified
+                self._display_variables = self.env_manager.get_all_variables()
+                
+        except EnvironmentError as e:
+            raise DecoratorError(f"Failed to load environment: {e}")
+
+    def _setup_display_hook(self) -> None:
+        """Setup display hooks for Python and IPython."""
+        # Setup IPython display hook
+        try:
+            from IPython import get_ipython
+            ipython = get_ipython()
+            if ipython:
+                ipython.events.register('post_run_cell', self._on_execute)
+        except ImportError:
+            pass
+        
+        # Setup sys.displayhook for standard Python
+        self._original_pdbhook = sys.displayhook
+        sys.displayhook = self._display_hook
+
+    def _restore_display_hook(self) -> None:
+        """Restore original display hooks."""
+        # Restore IPython hook
+        try:
+            from IPython import get_ipython
+            ipython = get_ipython()
+            if ipython:
+                try:
+                    ipython.events.unregister('post_run_cell', self._on_execute)
+                except (ValueError, AttributeError):
+                    pass
+        except ImportError:
+            pass
+        
+        # Restore sys.displayhook
+        if self._original_pdbhook:
+            sys.displayhook = self._original_pdbhook
+            self._original_pdbhook = None
+
+    def _on_execute(self, result: Any) -> None:
+        """Called after IPython cell execution."""
+        self.display()
+
+    def _display_hook(self, value: Any) -> None:
+        """Custom display hook for standard Python REPL."""
+        if value is not None:
+            self._original_pdbhook(value)
+            self.display()
+
+    def display(self) -> None:
+        """Display environment decoration."""
+        if not self.config.is_enabled() or not self._display_variables:
+            return
+        
+        try:
+            # Get terminal dimensions
+            terminal_info = self.terminal_manager.get_terminal_info()
+            
+            # Render decoration
+            decoration = self.renderer.render(
+                self._display_variables,
+                terminal_info['width'],
+                self.formatter
+            )
+            
+            # Display decoration
+            if decoration:
+                self.io_manager.write_line("")
+                self.io_manager.write_line(decoration)
+                self.io_manager.write_line("")
+                
+        except Exception as e:
+            self.io_manager.error(f"Error displaying decoration: {e}")
+
+    def start(self) -> None:
+        """Start the environment decorator."""
+        try:
+            # Load environment data
+            self.load_environment()
+            
+            # Display banner if enabled
+            if self.banner_manager.should_display():
+                self.banner_manager.display_banner()
+            
+            # Setup display hooks
+            self._setup_display_hook()
+            
+        except DecoratorError as e:
+            self.io_manager.error(f"Failed to start decorator: {e}")
+            sys.exit(1)
 
     def stop(self) -> None:
-        """Clean up and stop the decorator."""
-        try:
-            if self._env_vars is not None and not self._env_vars.empty:
-                self._terminal.restore_cursor()
-                clear_line()
-                self._terminal.flush()
-        finally:
-            self._active_keys.clear()
-            self._env_vars = None
+        """Stop the environment decorator and cleanup."""
+        self._restore_display_hook()
 
-    def update(self, changes: Dict[str, str]) -> None:
-        """Update display for specific key changes."""
-        if not changes:
-            return
-        
-        try:
-            self._terminal.move_to_last_line()
-            clear_line()
-            display_vars = self._filter_variables()
-            self._renderer.render(display_vars, self._active_keys)
-            self._terminal.flush()
-        except Exception as e:
-            self._terminal.print_error(f"Failed to update display: {e}")
+    def __enter__(self):
+        """Context manager entry."""
+        self.start()
+        return self
 
-    def reload_config(self) -> None:
-        """Reload configuration and refresh display."""
-        try:
-            self._config.reload()
-            self._env_vars = self._env_manager.load_from_file()
-            if self._env_vars is not None and not self._env_vars.empty:
-                self._terminal.move_to_last_line()
-                clear_line()
-                display_vars = self._filter_variables()
-                self._renderer.render(display_vars, self._active_keys)
-                self._terminal.flush()
-        except (ConfigError, InvalidEnvironmentError) as e:
-            self._terminal.print_error(f"Failed to reload configuration: {e}")
-
-    def watch(self, poll_interval: float = 5.0) -> None:
-        """Watch environment file for changes and update display."""
-        if not self._env_vars or not hasattr(self._env_vars, 'path') or not self._env_vars.path:
-            self._terminal.print_error("Cannot watch: no valid environment file loaded")
-            return
-
-        self._terminal.print_info(f"Watching for changes in {self._env_vars.path}...")
-        last_mtime = self._get_file_mtime(self._env_vars.path)
-
-        try:
-            while True:
-                time.sleep(poll_interval)
-                if not self._env_vars or not self._env_vars.path:
-                    break
-                    
-                current_mtime = self._get_file_mtime(self._env_vars.path)
-                if current_mtime != last_mtime:
-                    self._terminal.print_info("Environment file changed, reloading...")
-                    self._load_environment_variables(self._env_vars.path)
-                    self._display_initial_state()
-                    last_mtime = current_mtime
-        except KeyboardInterrupt:
-            self._terminal.print_info("Stopping watcher...")
-        except Exception as e:
-            self._terminal.print_error(f"Error watching file: {e}")
-
-    def _load_environment_variables(self, env_file_path: Optional[str] = None) -> None:
-        """Load environment variables from file."""
-        self._env_vars = self._env_manager.load_from_file(env_file_path)
-        if self._env_vars is None:
-            raise InvalidEnvironmentError("Failed to load environment variables")
-        
-        if self._env_vars.empty:
-            self._terminal.print_warning(
-                f"No displayable environment variables found in {env_file_path or 'default path'}"
-            )
-        else:
-            self._terminal.print_info(f"Loaded {len(self._env_vars.data)} variables from {self._env_vars.path}")
-            
-    def _setup_signal_handlers(self) -> None:
-        """Setup signal handlers for graceful shutdown."""
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            signal.signal(sig, self._signal_handler)
-
-    def _signal_handler(self, signum, frame) -> None:
-        """Handle shutdown signals."""
-        self._terminal.print_info("\nReceived shutdown signal, cleaning up...")
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        """Context manager exit."""
         self.stop()
-        sys.exit(0)
 
-    def _filter_variables(self) -> Dict[str, str]:
-        """Filter variables based on configuration."""
-        if self._env_vars is None:
-            return {}
-            
-        display_vars = {}
-        if not self._config.display_keys:
-            display_vars = self._env_vars.data
-        else:
-            for key in self._config.display_keys:
-                if key in self._env_vars.data:
-                    display_vars[key] = self._env_vars.data[key]
+    def get_variables(self) -> Dict[str, Any]:
+        """Get current display variables.
+        
+        Returns:
+            Dictionary of environment variables being displayed
+        """
+        return self._display_variables.copy()
 
-        self._active_keys = set(display_vars.keys())
-        return display_vars
-
-    def _get_file_mtime(self, path: str) -> float:
-        """Get file modification time safely."""
-        try:
-            return os.path.getmtime(path)
-        except OSError:
-            return -1.0
-
-    def _display_initial_state(self) -> None:
-        """Display the initial state of variables."""
-        if self._env_vars is not None and not self._env_vars.empty:
-            display_vars = self._filter_variables()
-            self._renderer.render(display_vars, self._active_keys)
-            self._terminal.flush()
+    def update_variables(self, variables: Dict[str, Any]) -> None:
+        """Update display variables.
+        
+        Args:
+            variables: Dictionary of variables to update
+        """
+        self._display_variables.update(variables)
