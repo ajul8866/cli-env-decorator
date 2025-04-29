@@ -1,228 +1,233 @@
-"""Command-line interface for the CLI Environment Decorator."""
+"""Command-line interface for the CLI environment decorator."""
 
 import argparse
 import sys
-from typing import Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
-try:
-    from .config import Config
-    from .core import EnvDecorator
-    from .exceptions import ConfigError, EnvFileError
-    from .interactive import InteractiveMode
-    from .io import IOManager
-    from .version import __version__
-except ImportError:
-    # Fallback for direct execution
-    from cli_env_decorator.config import Config
-    from cli_env_decorator.core import EnvDecorator
-    from cli_env_decorator.exceptions import ConfigError, EnvFileError
-    from cli_env_decorator.interactive import InteractiveMode
-    from cli_env_decorator.io import IOManager
-    from cli_env_decorator.version import __version__
+from .banner import Banner
+from .config import ConfigManager
+from .core import EnvDecorator
+from .exceptions import ConfigError, EnvDecoratorError
+from .interactive import InteractiveEditor
+from .io import IOManager
+from .loader import EnvLoader
+from .renderer import Renderer
+from .terminal import TerminalManager
 
 
-def parse_args(args: Optional[list] = None) -> argparse.Namespace:
-    """Parse command line arguments.
-    
-    Args:
-        args: Optional list of arguments to parse (defaults to sys.argv)
-        
-    Returns:
-        Parsed arguments namespace
-    """
+def create_parser() -> argparse.ArgumentParser:
+    """Create and configure the argument parser."""
     parser = argparse.ArgumentParser(
-        prog='cli-env-decorator',
-        description='Display environment variables in terminal decoration',
+        prog="cli-env-decorator",
+        description="Display environment variables in terminal decoration",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  cli-env-decorator                    # Use default config
-  cli-env-decorator --interactive      # Interactive configuration
-  cli-env-decorator --env .env.prod    # Use specific env file
-  cli-env-decorator --no-colors        # Disable colored output
-  cli-env-decorator --config custom.toml  # Use custom config file
-        """
     )
     
     parser.add_argument(
-        '--version',
-        action='version',
-        version=f'cli-env-decorator {__version__}'
+        "--env-file",
+        type=str,
+        default=".env",
+        help="Path to environment file (default: .env)",
     )
     
     parser.add_argument(
-        '--env', '-e',
-        help='Path to environment file (default: .env)',
-        metavar='FILE'
+        "--config",
+        type=str,
+        default=None,
+        help="Path to configuration file",
     )
     
     parser.add_argument(
-        '--config', '-c',
-        help='Path to configuration file',
-        metavar='FILE'
+        "--variables",
+        type=str,
+        nargs="*",
+        help="Specific variables to display",
     )
     
     parser.add_argument(
-        '--interactive', '-i',
-        action='store_true',
-        help='Start interactive configuration mode'
+        "--group",
+        type=str,
+        action="append",
+        help="Display variables from specific groups",
     )
     
     parser.add_argument(
-        '--no-colors',
-        action='store_true',
-        help='Disable colored output'
+        "--format",
+        type=str,
+        choices=["plain", "json", "table"],
+        default="plain",
+        help="Output format (default: plain)",
     )
     
     parser.add_argument(
-        '--init',
-        action='store_true',
-        help='Initialize default configuration file'
+        "--position",
+        type=str,
+        choices=["top", "bottom", "left", "right"],
+        default="bottom",
+        help="Position of decoration (default: bottom)",
     )
     
     parser.add_argument(
-        '--show',
-        help='Show specific environment variables (comma-separated)',
-        metavar='VARS'
+        "--no-color",
+        action="store_true",
+        help="Disable colored output",
     )
     
     parser.add_argument(
-        '--position',
-        choices=['top', 'bottom', 'left', 'right'],
-        help='Display position (overrides config)'
+        "--interactive",
+        action="store_true",
+        help="Start interactive configuration mode",
     )
     
     parser.add_argument(
-        '--style',
-        choices=['minimal', 'compact', 'detailed', 'colorful'],
-        help='Display style (overrides config)'
+        "--list-vars",
+        action="store_true",
+        help="List all available environment variables",
     )
     
     parser.add_argument(
-        '--dry-run',
-        action='store_true',
-        help='Show what would be displayed without applying decoration'
+        "--version",
+        action="version",
+        version="%(prog)s 1.0.0",
     )
     
-    parser.add_argument(
-        'command',
-        nargs=argparse.REMAINDER,
-        help='Command to run with decorated environment'
-    )
-    
-    return parser.parse_args(args)
+    return parser
 
 
-def main(args: Optional[list] = None) -> int:
-    """Main entry point for the CLI application.
-    
-    Args:
-        args: Optional list of arguments (defaults to sys.argv)
-        
-    Returns:
-        Exit code (0 for success, non-zero for error)
-    """
+def list_variables(loader: EnvLoader, env_file: Path, io: IOManager) -> None:
+    """List all available environment variables."""
     try:
-        parsed_args = parse_args(args)
+        env_data = loader.load_file(env_file)
+        if not env_data:
+            io.print_warning(f"No variables found in {env_file}")
+            return
         
-        # Initialize I/O manager
-        use_colors = not parsed_args.no_colors
-        io = IOManager(use_colors=use_colors)
+        io.print_info(f"\nVariables in {env_file}:")
+        for key, value in sorted(env_data.items()):
+            # Mask sensitive values
+            if any(keyword in key.lower() for keyword in ['password', 'secret', 'token', 'key']):
+                value = '*' * min(len(value), 8)
+            io.print_info(f"  {key}: {value}")
+    
+    except Exception as e:
+        io.print_error(f"Failed to load variables: {e}")
+
+
+def run_interactive_mode(config_manager: ConfigManager, io: IOManager) -> None:
+    """Run interactive configuration mode."""
+    try:
+        editor = InteractiveEditor(config_manager)
+        config = editor.run_interactive_config()
+        io.print_success("Configuration completed successfully")
+    except KeyboardInterrupt:
+        io.print_info("\nConfiguration cancelled by user")
+    except Exception as e:
+        io.print_error(f"Configuration failed: {e}")
+
+
+def main(args: Optional[List[str]] = None) -> int:
+    """Main CLI entry point."""
+    parser = create_parser()
+    parsed_args = parser.parse_args(args)
+    
+    io = IOManager()
+    
+    try:
+        # Initialize configuration manager
+        config_path = Path(parsed_args.config) if parsed_args.config else None
+        config_manager = ConfigManager(config_path)
         
-        # Handle init flag
-        if parsed_args.init:
-            config = Config(config_file=parsed_args.config)
-            if config.exists():
-                if not io.confirm(f"Configuration file {config.config_file} exists. Overwrite?"):
-                    return 1
-            config.save_defaults()
-            io.success(f"Initialized configuration at {config.config_file}")
+        # Load configuration
+        try:
+            config = config_manager.load_config()
+        except ConfigError as e:
+            io.print_error(f"Configuration error: {e}")
+            return 1
+        
+        # Override config with command-line arguments
+        if parsed_args.env_file != ".env":
+            config['env_file'] = parsed_args.env_file
+        
+        if parsed_args.no_color:
+            config['no_color'] = True
+        
+        if parsed_args.format != "plain":
+            config['format'] = {'type': parsed_args.format}
+        
+        if parsed_args.position != "bottom":
+            config['position'] = parsed_args.position
+        
+        # Handle list variables command
+        if parsed_args.list_vars:
+            loader = EnvLoader()
+            env_file = Path(config.get('env_file', '.env'))
+            list_variables(loader, env_file, io)
             return 0
         
         # Handle interactive mode
         if parsed_args.interactive:
-            try:
-                config = Config(config_file=parsed_args.config)
-                if not config.exists():
-                    config.load_defaults()
-                
-                # Override env file if specified
-                if parsed_args.env:
-                    config.env_file = parsed_args.env
-                    
-                interactive_mode = InteractiveMode(io)
-                success = interactive_mode.configure_interactively(config)
-                return 0 if success else 1
-                
-            except ConfigError as e:
-                io.error(f"Configuration error: {e}")
-                return 1
-            except KeyboardInterrupt:
-                io.warning("\nOperation cancelled by user")
-                return 130
+            run_interactive_mode(config_manager, io)
+            return 0
         
-        # Load configuration
-        try:
-            config = Config(config_file=parsed_args.config)
-            config.load()
-        except ConfigError as e:
-            io.error(f"Configuration error: {e}")
-            return 1
+        # Initialize components
+        loader = EnvLoader()
+        terminal = TerminalManager()
+        renderer = Renderer()
+        banner = Banner()
         
-        # Override config with command line arguments
-        if parsed_args.env:
-            config.env_file = parsed_args.env
-        if parsed_args.position:
-            config.position = parsed_args.position
-        if parsed_args.style:
-            config.style = parsed_args.style
+        # Load environment variables
+        env_file = Path(config.get('env_file', '.env'))
+        if not env_file.exists():
+            io.print_warning(f"Environment file not found: {env_file}")
         
-        # Handle show flag
-        if parsed_args.show:
-            config.display_vars = [v.strip() for v in parsed_args.show.split(',') if v.strip()]
+        env_data = loader.load_file(env_file)
+        
+        # Filter variables
+        display_vars = parsed_args.variables or config.get('display', [])
+        if display_vars:
+            filtered_env = {k: v for k, v in env_data.items() if k in display_vars}
+        else:
+            filtered_env = env_data
+        
+        # Apply group filtering
+        if parsed_args.group:
+            groups = config.get('groups', {})
+            for group in parsed_args.group:
+                if group in groups:
+                    patterns = groups[group]
+                    for pattern in patterns:
+                        for key, value in env_data.items():
+                            if pattern.replace('*', '') in key:
+                                filtered_env[key] = value
         
         # Initialize decorator
-        try:
-            decorator = EnvDecorator(config, io_manager=io)
-        except (ConfigError, EnvFileError) as e:
-            io.error(f"Initialization error: {e}")
-            return 1
+        decorator = EnvDecorator(
+            config=config,
+            terminal=terminal,
+            renderer=renderer,
+            banner=banner,
+        )
         
-        # Handle dry run
-        if parsed_args.dry_run:
-            output = decorator.get_preview()
-            if output:
-                io.info("\nPreview of decoration output:")
-                io.print(output)
-            else:
-                io.warning("No variables would be displayed")
-            return 0
+        # Display environment variables
+        decorator.display(filtered_env)
         
-        # Apply decoration
-        if parsed_args.command:
-            # Run with decoration
-            return decorator.run_with_decoration(parsed_args.command)
-        else:
-            # Just display decoration
-            decorator.apply()
-            return 0
-            
+        return 0
+    
     except KeyboardInterrupt:
-        # Clean shutdown on Ctrl+C
-        return 130
+        io.print_info("\nOperation cancelled by user")
+        return 1
+    
+    except EnvDecoratorError as e:
+        io.print_error(f"Error: {e}")
+        return 1
+    
     except Exception as e:
-        # Unexpected error
-        try:
-            io.error(f"Unexpected error: {e}")
-        except Exception:
-            print(f"Unexpected error: {e}", file=sys.stderr)
+        io.print_error(f"Unexpected error: {e}")
+        if not config.get('debug', False):
+            io.print_info("Run with --debug for more information")
         return 1
 
 
-def entry_point() -> None:
-    """Entry point for console script."""
+if __name__ == "__main__":
     sys.exit(main())
-
-
-if __name__ == '__main__':
-    entry_point()
