@@ -1,211 +1,154 @@
-"""Loads environment variables from various sources."""
+"""Environment variable loader."""
 
 import os
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Union
+from typing import Dict, List, Optional, Set, Union
 
-from cli_env_decorator.exceptions import FileLoadError
-
-try:
-    from dotenv import dotenv_values, load_dotenv
-except ImportError:
-    load_dotenv = None
-    dotenv_values = None
+from .environment import get_env_vars, load_env_file
+from .exceptions import EnvFileNotFoundError, InvalidEnvFileError, ValidationError
 
 
 class EnvLoader:
-    """Handles loading environment variables from .env files."""
-
-    @staticmethod
-    def load_file(file_path: Union[str, Path]) -> bool:
-        """Load environment variables from a file into os.environ.
-
+    """Handles loading and filtering of environment variables."""
+    
+    def __init__(self, env_file: Optional[Union[str, Path]] = None):
+        """Initialize the loader.
+        
         Args:
-            file_path: Path to the environment file (e.g., .env)
-
+            env_file: Optional path to environment file
+        """
+        self.env_file = Path(env_file) if env_file else None
+        self._validate_env_file()
+    
+    def _validate_env_file(self) -> None:
+        """Validate the environment file path."""
+        if self.env_file is None:
+            return
+        
+        # Convert to absolute path
+        if not self.env_file.is_absolute():
+            self.env_file = Path.cwd() / self.env_file
+        
+        # Check if file exists
+        if not self.env_file.exists():
+            raise EnvFileNotFoundError(f"Environment file not found: {self.env_file}")
+        
+        # Check if file is readable
+        if not os.access(self.env_file, os.R_OK):
+            raise ValidationError(f"Environment file is not readable: {self.env_file}")
+    
+    def load(
+        self,
+        keys: Optional[List[str]] = None,
+        group_filter: Optional[str] = None,
+        debug: bool = False
+    ) -> Dict[str, str]:
+        """Load environment variables with optional filtering.
+        
+        Args:
+            keys: Optional list of specific keys to load
+            group_filter: Optional group filter (e.g., "ConnectionStrings")
+            debug: If True, returns all variables without filtering
+            
         Returns:
-            True if loading was attempted, False if dotenv library is not available.
-
+            Dictionary of environment variables
+            
         Raises:
-            FileLoadError: If the file cannot be loaded.
+            ValidationError: If invalid arguments are provided
         """
-        if load_dotenv is None:
-            return False
+        # Validate arguments
+        if keys is not None and not isinstance(keys, list):
+            raise ValidationError("Keys must be a list of strings")
         
-        path = Path(file_path)
-        if not path.is_file():
-            raise FileLoadError(f"Environment file not found: {file_path}")
+        if keys and not all(isinstance(k, str) for k in keys):
+            raise ValidationError("All keys must be strings")
         
-        try:
-            load_dotenv(path, override=True)
-            return True
-        except Exception as e:
-            raise FileLoadError(f"Failed to load environment file {file_path}: {e}")
-
-    @staticmethod
-    def get_vars_from_file(file_path: Union[str, Path]) -> Dict[str, Optional[str]]:
-        """Read environment variables from a file without loading them.
-
-        Args:
-            file_path: Path to the environment file
-
+        if group_filter is not None and not isinstance(group_filter, str):
+            raise ValidationError("Group filter must be a string")
+        
+        if not isinstance(debug, bool):
+            raise ValidationError("Debug must be a boolean")
+        
+        # In debug mode, we want all variables
+        if debug:
+            all_vars: Dict[str, str] = {}
+            if self.env_file:
+                try:
+                    all_vars = load_env_file(self.env_file)
+                except (EnvFileNotFoundError, InvalidEnvFileError):
+                    # In debug mode, continue with system vars if file fails
+                    pass
+            # Always include system vars in debug mode
+            all_vars.update({k: v for k, v in os.environ.items() if k not in all_vars})
+            return all_vars
+        
+        # Normal loading with filtering
+        return get_env_vars(self.env_file, keys, group_filter)
+    
+    def get_all(self) -> Dict[str, str]:
+        """Get all environment variables (system + file).
+        
         Returns:
-            Dictionary of key-value pairs from the file.
-
-        Raises:
-            FileLoadError: If the file cannot be loaded.
+            Dictionary of all environment variables
         """
-        if dotenv_values is None:
-            raise FileLoadError(
-                "The 'python-dotenv' package is required to load .env files. "
-                "Please install it with 'pip install python-dotenv'."
-            )
+        all_vars: Dict[str, str] = {}
         
-        path = Path(file_path)
-        if not path.is_file():
-            raise FileLoadError(f"Environment file not found: {file_path}")
+        # Load system environment first
+        all_vars.update(os.environ)
         
-        try:
-            return dotenv_values(path)
-        except Exception as e:
-            raise FileLoadError(f"Failed to read environment file {file_path}: {e}")
-
-
-class EnvironmentResolver:
-    """Resolves environment variables, handling .NET-style nested keys."""
-
-    @staticmethod
-    def get(key: str, default: Any = None) -> Optional[str]:
-        """Get an environment variable value, supporting .NET-style keys.
-
-        Args:
-            key: The environment variable key (e.g., 'API_KEY' or 'ConnectionStrings:DefaultConnection')
-            default: Default value if key is not found
-
-        Returns:
-            The environment variable value or default
-        """
-        if ':' in key:
-            parts = key.split(':')
-            base_key = parts[0]
-            nested_key = ':'.join(parts[1:])
-            
-            base_value = os.environ.get(base_key, '')
-            if not base_value:
-                return default
-            
+        # Override with file variables if file exists
+        if self.env_file and self.env_file.exists():
             try:
-                import json
-                data = json.loads(base_value)
-            except (json.JSONDecodeError, TypeError):
-                # Not a JSON value, can't resolve nested key
-                return default
-            
-            try:
-                for part in nested_key.split(':'):
-                    data = data[part]
-                return str(data) if data is not None else default
-            except (KeyError, TypeError):
-                return default
-        else:
-            return os.environ.get(key, default)
-
-    @staticmethod
-    def get_all(keys: list) -> Dict[str, Optional[str]]:
-        """Get multiple environment variable values.
-
-        Args:
-            keys: List of environment variable keys
-
-        Returns:
-            Dictionary of key-value pairs
-        """
-        return {key: EnvironmentResolver.get(key) for key in keys}
-
-    @staticmethod
-    def get_matching(prefix: str) -> Dict[str, Optional[str]]:
-        """Get all environment variables with a specific prefix.
-
-        Args:
-            prefix: The prefix to match (e.g., 'APP_')
-
-        Returns:
-            Dictionary of matching key-value pairs
-        """
-        return {
-            key: EnvironmentResolver.get(key)
-            for key in os.environ
-            if key.startswith(prefix)
-        }
-
-
-class CompositeEnvSource:
-    """Combines multiple environment sources (file, system env) for lookups."""
-
-    def __init__(self, file_path: Optional[Union[str, Path]] = None):
-        """Initialize the composite source.
-
-        Args:
-            file_path: Optional path to a .env file to load
-        """
-        self._file_vars: Dict[str, Optional[str]] = {}
-        if file_path:
-            try:
-                self._file_vars = EnvLoader.get_vars_from_file(file_path)
-            except FileLoadError:
-                # Don't fail initialization, just proceed without file vars
+                file_vars = load_env_file(self.env_file)
+                all_vars.update(file_vars)
+            except (EnvFileNotFoundError, InvalidEnvFileError) as e:
+                # In case of error, just return system vars
                 pass
-
-    def get(self, key: str, default: Any = None) -> Optional[str]:
-        """Get a variable from the combined sources.
-
-        Checks in order: loaded file variables, then os.environ.
-
+        
+        return all_vars
+    
+    def list_keys(self) -> Set[str]:
+        """List all available environment variable keys.
+        
+        Returns:
+            Set of all environment variable keys
+        """
+        all_vars = self.get_all()
+        return set(all_vars.keys())
+    
+    def search_keys(self, pattern: str) -> Set[str]:
+        """Search for keys matching a pattern.
+        
         Args:
-            key: The environment variable key
-            default: Default value if key is not found
-
+            pattern: Search pattern (supports wildcards)
+            
         Returns:
-            The environment variable value or default
+            Set of matching keys
         """
-        if key in self._file_vars:
-            return self._file_vars[key]
-        return EnvironmentResolver.get(key, default)
-
-    def as_dict(self) -> Dict[str, Optional[str]]:
-        """Return the combined environment as a dictionary.
-
-        Note: This will not resolve .NET-style nested keys.
-        It provides a flat view of available keys.
-
+        import fnmatch
+        
+        all_keys = self.list_keys()
+        pattern = pattern.lower()
+        
+        matches = set()
+        for key in all_keys:
+            if fnmatch.fnmatch(key.lower(), pattern):
+                matches.add(key)
+        
+        return matches
+    
+    def has_key(self, key: str) -> bool:
+        """Check if a specific environment variable exists.
+        
+        Args:
+            key: Environment variable key
+            
         Returns:
-            A dictionary representing the environment variables
+            True if key exists, False otherwise
         """
-        combined: Dict[str, Optional[str]] = {}
-        # Start with file variables
-        combined.update(self._file_vars)
-        # Update with system environment, overriding file values
-        combined.update(os.environ)
-        return combined
-
-    def __contains__(self, key: str) -> bool:
-        """Check if a key exists in any of the sources."""
-        return key in self._file_vars or EnvironmentResolver.get(key) is not None
-
-    def keys(self):
-        """Get all available keys from combined sources."""
-        file_keys = set(self._file_vars.keys())
-        env_keys = set(os.environ.keys())
-        return list(file_keys.union(env_keys))
-
-    def items(self):
-        """Get all key-value pairs from the combined sources."""
-        combined = self.as_dict()
-        return combined.items()
-
-    def __getitem__(self, key: str) -> Optional[str]:
-        """Dictionary-style access to environment variables."""
-        value = self.get(key)
-        if value is None:
-            raise KeyError(key)
-        return value
+        return key in self.get_all()
+    
+    def reload(self) -> None:
+        """Reload the environment file validation."""
+        if self.env_file:
+            self._validate_env_file()

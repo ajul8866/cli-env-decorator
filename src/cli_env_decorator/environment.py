@@ -1,131 +1,156 @@
-"""Environment variable management module."""
+"""Environment variable management."""
 
 import os
+import re
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Dict, List, Optional
 
-from .config import Config
-from .exceptions import EnvironmentFileError, EnvironmentVariableError
-from .loader import EnvironmentLoader
-from .io import safe_load_file
+from .exceptions import EnvFileNotFoundError, InvalidEnvFileError
+from .io import read_file
 
 
-class EnvironmentManager:
-    """Manages environment variables loading and resolution."""
+def expand_env_vars(value: str) -> str:
+    """Expand environment variables in a string."""
+    # Handle ${VAR} and $VAR patterns
+    def replace_var(match):
+        var_name = match.group(1) if match.group(1) else match.group(2)
+        return os.getenv(var_name, '')
+    
+    # Pattern matches either ${VAR} or $VAR
+    pattern = r'\${([^}]+)}|\$([A-Za-z_][A-Za-z0-9_]*)'
+    return re.sub(pattern, replace_var, value)
 
-    def __init__(self, config: Config):
-        """Initialize the environment manager.
 
-        Args:
-            config: The application configuration object.
-        """
-        self._config = config
-        self._loader = EnvironmentLoader()
-        self._env_vars: Dict[str, Any] = {}
+def load_env_file(file_path: Path) -> Dict[str, str]:
+    """Load environment variables from a file.
+    
+    Args:
+        file_path: Path to the environment file
+        
+    Returns:
+        Dictionary of environment variables
+        
+    Raises:
+        EnvFileNotFoundError: If file doesn't exist
+        InvalidEnvFileError: If file format is invalid
+    """
+    if not file_path.exists():
+        raise EnvFileNotFoundError(f"Environment file not found: {file_path}")
+    
+    env_vars: Dict[str, str] = {}
+    
+    try:
+        content = read_file(file_path)
+        
+        # Parse each line
+        for line_num, line in enumerate(content.split('\n'), 1):
+            line = line.strip()
+            
+            # Skip comments and empty lines
+            if not line or line.startswith('#'):
+                continue
+                
+            # Check for variable assignment
+            if '=' not in line:
+                continue  # Skip lines without assignments
+                
+            key, value = line.split('=', 1)
+            key = key.strip()
+            value = value.strip()
+            
+            # Remove quotes if present
+            if (value.startswith('"') and value.endswith('"')) or \
+               (value.startswith("'") and value.endswith("'")):
+                value = value[1:-1]
+            
+            # Expand environment variables
+            value = expand_env_vars(value)
+            
+            env_vars[key] = value
+            
+    except Exception as e:
+        raise InvalidEnvFileError(f"Error parsing env file at line {line_num}: {e}") from e
+    
+    return env_vars
 
-    def load_environment(self, env_file_path: Optional[Union[str, Path]] = None) -> None:
-        """Load environment variables from the specified file.
 
-        Args:
-            env_file_path: Path to the environment file. If None, uses config.
-
-        Raises:
-            EnvironmentFileError: If there's an error loading the file.
-        """
-        if env_file_path:
-            env_path = Path(env_file_path)
-        elif self._config.env_file:
-            env_path = Path(self._config.env_file)
-        else:
-            raise EnvironmentFileError("No environment file specified")
-
-        if not env_path.exists():
-            raise EnvironmentFileError(f"Environment file not found: {env_path}")
-
+def get_env_vars(
+    env_file: Optional[Path] = None,
+    keys: Optional[List[str]] = None,
+    group_filter: Optional[str] = None,
+    debug: bool = False
+) -> Dict[str, str]:
+    """Get environment variables from file and/or system.
+    
+    Args:
+        env_file: Optional path to env file
+        keys: Optional list of specific keys to retrieve
+        group_filter: Optional group filter (e.g., "ConnectionStrings")
+        debug: If True, return all environment variables from the file
+        
+    Returns:
+        Dictionary of environment variables
+    """
+    result: Dict[str, str] = {}
+    
+    # Load from file if specified
+    file_vars: Dict[str, str] = {}
+    if env_file:
         try:
-            file_content = safe_load_file(env_path)
-            if file_content is None:
-                raise EnvironmentFileError(f"Could not read environment file: {env_path}")
-            self._env_vars = self._loader.load(file_content)
-        except EnvironmentFileError as e:
-            raise
-        except Exception as e:
-            raise EnvironmentFileError(f"Error parsing environment file: {e}") from e
-
-    def resolve_variables(self) -> Dict[str, str]:
-        """Resolve the required environment variables.
-
-        Returns:
-            A dictionary of resolved environment variables.
-
-        Raises:
-            EnvironmentVariableError: If a required variable is not found.
-        """
-        resolved: Dict[str, str] = {}
-
-        for key in self._config.display_vars:
-            value = self._resolve_key(key)
-            if value is not None:
-                resolved[key] = value
+            file_vars = load_env_file(env_file)
+        except (EnvFileNotFoundError, InvalidEnvFileError) as e:
+            if debug:  # Include errors in debug mode but don't fail
+                file_vars = {"ERROR": str(e)}
             else:
-                raise EnvironmentVariableError(f"Environment variable not found: {key}")
+                raise
+    
+    # Apply filters
+    if debug:
+        # In debug mode, show all variables from the file
+        result = file_vars.copy()
+        # Also include requested keys if they exist in system env
+        if keys:
+            for key in keys:
+                if key in os.environ and key not in result:
+                    result[key] = os.environ[key]
+    else:
+        # Normal mode: filter based on keys and/or group
+        all_vars = {**os.environ, **file_vars}
+        
+        if keys:
+            # Filter by specific keys
+            for key in keys:
+                if key in all_vars:
+                    result[key] = all_vars[key]
+                elif group_filter:
+                    # Try to find key in group format
+                    group_key = f"{group_filter}:{key}"
+                    if group_key in all_vars:
+                        result[group_key] = all_vars[group_key]
+        elif group_filter:
+            # Filter by group prefix
+            prefix = f"{group_filter}:"
+            for key, value in all_vars.items():
+                if key.startswith(prefix):
+                    result[key] = value
+    
+    return result
 
-        return resolved
 
-    def _resolve_key(self, key: str) -> Optional[str]:
-        """Resolve a single key, supporting nested structures like 'ConnectionStrings:DefaultConnection'.
-
-        Args:
-            key: The key to resolve.
-
-        Returns:
-            The resolved value or None if not found.
-        """
-        if ':' in key:
-            # Handle nested keys for .NET configuration format
-            return self._resolve_nested_key(key)
-        else:
-            return os.getenv(key) or str(self._env_vars.get(key))
-
-    def _resolve_nested_key(self, key: str) -> Optional[str]:
-        """Resolve a nested key like 'ConnectionStrings:DefaultConnection'.
-
-        Args:
-            key: The nested key to resolve.
-
-        Returns:
-            The resolved value or None if not found.
-        """
-        parts = key.split(':')
-        current = self._env_vars
-
-        try:
-            for part in parts:
-                if isinstance(current, dict):
-                    current = current[part]
-                else:
-                    return None
-            return str(current)
-        except (KeyError, TypeError):
-            return None
-
-    def get_all_variables(self) -> Dict[str, Any]:
-        """Get all loaded environment variables.
-
-        Returns:
-            A dictionary of all loaded environment variables.
-        """
-        return self._env_vars.copy()
-
-    def check_required_vars(self) -> Tuple[bool, list]:
-        """Check if all required variables are present.
-
-        Returns:
-            A tuple of (all_present, missing_vars)
-        """
-        missing = []
-        for var in self._config.required_vars:
-            if self._resolve_key(var) is None:
-                missing.append(var)
-
-        return (len(missing) == 0, missing)
+def get_all_env_vars(env_file: Optional[Path] = None) -> Dict[str, str]:
+    """Get all environment variables from both system and file.
+    
+    Args:
+        env_file: Optional path to env file
+        
+    Returns:
+        Dictionary of all environment variables, with file vars taking precedence
+    """
+    all_vars = dict(os.environ)
+    
+    if env_file:
+        file_vars = load_env_file(env_file)
+        # File variables take precedence over system ones
+        all_vars.update(file_vars)
+    
+    return all_vars
