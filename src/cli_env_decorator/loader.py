@@ -1,154 +1,131 @@
-"""Environment variable loader."""
+"""Environment variable loading utilities.
 
-import os
+This module provides functions to load environment variables from various sources,
+including .env files and .NET-style configuration files.
+"""
+
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Union
+from typing import Dict, Any, Optional, List
 
-from .environment import get_env_vars, load_env_file
-from .exceptions import EnvFileNotFoundError, InvalidEnvFileError, ValidationError
+from dotenv import dotenv_values, load_dotenv
+
+from .exceptions import FileLoadError, InvalidConfigError
+from .environment import EnvironmentManager
+from .models import LoadedConfig
+from .defaults import DEFAULT_ENCODING
 
 
-class EnvLoader:
-    """Handles loading and filtering of environment variables."""
-    
-    def __init__(self, env_file: Optional[Union[str, Path]] = None):
-        """Initialize the loader.
-        
-        Args:
-            env_file: Optional path to environment file
-        """
-        self.env_file = Path(env_file) if env_file else None
-        self._validate_env_file()
-    
-    def _validate_env_file(self) -> None:
-        """Validate the environment file path."""
-        if self.env_file is None:
-            return
-        
-        # Convert to absolute path
-        if not self.env_file.is_absolute():
-            self.env_file = Path.cwd() / self.env_file
-        
-        # Check if file exists
-        if not self.env_file.exists():
-            raise EnvFileNotFoundError(f"Environment file not found: {self.env_file}")
-        
-        # Check if file is readable
-        if not os.access(self.env_file, os.R_OK):
-            raise ValidationError(f"Environment file is not readable: {self.env_file}")
-    
-    def load(
-        self,
-        keys: Optional[List[str]] = None,
-        group_filter: Optional[str] = None,
-        debug: bool = False
-    ) -> Dict[str, str]:
-        """Load environment variables with optional filtering.
-        
-        Args:
-            keys: Optional list of specific keys to load
-            group_filter: Optional group filter (e.g., "ConnectionStrings")
-            debug: If True, returns all variables without filtering
-            
-        Returns:
-            Dictionary of environment variables
-            
-        Raises:
-            ValidationError: If invalid arguments are provided
-        """
-        # Validate arguments
-        if keys is not None and not isinstance(keys, list):
-            raise ValidationError("Keys must be a list of strings")
-        
-        if keys and not all(isinstance(k, str) for k in keys):
-            raise ValidationError("All keys must be strings")
-        
-        if group_filter is not None and not isinstance(group_filter, str):
-            raise ValidationError("Group filter must be a string")
-        
-        if not isinstance(debug, bool):
-            raise ValidationError("Debug must be a boolean")
-        
-        # In debug mode, we want all variables
-        if debug:
-            all_vars: Dict[str, str] = {}
-            if self.env_file:
-                try:
-                    all_vars = load_env_file(self.env_file)
-                except (EnvFileNotFoundError, InvalidEnvFileError):
-                    # In debug mode, continue with system vars if file fails
-                    pass
-            # Always include system vars in debug mode
-            all_vars.update({k: v for k, v in os.environ.items() if k not in all_vars})
-            return all_vars
-        
-        # Normal loading with filtering
-        return get_env_vars(self.env_file, keys, group_filter)
-    
-    def get_all(self) -> Dict[str, str]:
-        """Get all environment variables (system + file).
-        
-        Returns:
-            Dictionary of all environment variables
-        """
-        all_vars: Dict[str, str] = {}
-        
-        # Load system environment first
-        all_vars.update(os.environ)
-        
-        # Override with file variables if file exists
-        if self.env_file and self.env_file.exists():
+def load_from_file(file_path: Path) -> Dict[str, str]:
+    """Load environment variables from a specified file.
+
+    Args:
+        file_path: Path to the environment file.
+
+    Returns:
+        Dictionary of key-value pairs from the file.
+
+    Raises:
+        FileLoadError: If the file cannot be loaded.
+    """
+    if not file_path.is_file():
+        raise FileLoadError(f"Environment file not found: {file_path}")
+
+    try:
+        # Use dotenv_values to read without modifying os.environ
+        env_vars = dotenv_values(str(file_path), encoding=DEFAULT_ENCODING)
+        # dotenv_values returns a dict with strings, but values can be None for empty lines
+        return {k: v for k, v in env_vars.items() if v is not None}
+    except Exception as e:
+        raise FileLoadError(f"Failed to load environment file {file_path}: {e}")
+
+
+def flatten_dotnet_config(config_dict: Dict[str, Any], parent_key: str = '', sep: str = ':') -> Dict[str, str]:
+    """Flatten a nested dictionary into a .NET-style key-value mapping.
+
+    Args:
+        config_dict: The nested dictionary to flatten.
+        parent_key: The parent key for nested items.
+        sep: Separator for joining keys.
+
+    Returns:
+        Flattened dictionary with string keys and values.
+
+    Raises:
+        InvalidConfigError: If the structure is not as expected.
+    """
+    items = []
+    for key, value in config_dict.items():
+        new_key = f"{parent_key}{sep}{key}" if parent_key else key
+        if isinstance(value, dict):
+            items.extend(flatten_dotnet_config(value, new_key, sep).items())
+        else:
+            # Ensure all values are strings
             try:
-                file_vars = load_env_file(self.env_file)
-                all_vars.update(file_vars)
-            except (EnvFileNotFoundError, InvalidEnvFileError) as e:
-                # In case of error, just return system vars
-                pass
-        
-        return all_vars
-    
-    def list_keys(self) -> Set[str]:
-        """List all available environment variable keys.
-        
-        Returns:
-            Set of all environment variable keys
-        """
-        all_vars = self.get_all()
-        return set(all_vars.keys())
-    
-    def search_keys(self, pattern: str) -> Set[str]:
-        """Search for keys matching a pattern.
-        
-        Args:
-            pattern: Search pattern (supports wildcards)
-            
-        Returns:
-            Set of matching keys
-        """
-        import fnmatch
-        
-        all_keys = self.list_keys()
-        pattern = pattern.lower()
-        
-        matches = set()
-        for key in all_keys:
-            if fnmatch.fnmatch(key.lower(), pattern):
-                matches.add(key)
-        
-        return matches
-    
-    def has_key(self, key: str) -> bool:
-        """Check if a specific environment variable exists.
-        
-        Args:
-            key: Environment variable key
-            
-        Returns:
-            True if key exists, False otherwise
-        """
-        return key in self.get_all()
-    
-    def reload(self) -> None:
-        """Reload the environment file validation."""
-        if self.env_file:
-            self._validate_env_file()
+                items.append((new_key, str(value)))
+            except Exception as e:
+                raise InvalidConfigError(f"Cannot convert value for key '{new_key}' to string: {e}")
+    return dict(items)
+
+
+def merge_configs(configs: List[Dict[str, str]]) -> Dict[str, str]:
+    """Merge a list of configuration dictionaries.
+
+    Args:
+        configs: List of dictionaries to merge.
+
+    Returns:
+        Merged dictionary with later configs overriding earlier ones.
+    """
+    merged = {}
+    for config in configs:
+        merged.update(config)
+    return merged
+
+
+def apply_config_to_environment(env_manager: EnvironmentManager, config: Dict[str, str]) -> None:
+    """Apply a configuration dictionary to the environment manager.
+
+    Args:
+        env_manager: Environment manager instance.
+        config: Dictionary of key-value pairs to apply.
+    """
+    for key, value in config.items():
+        env_manager.set_variable(key, value)
+
+
+def load_and_apply_environment(env_file: Optional[Path] = None) -> LoadedConfig:
+    """Load environment from .env file and apply it to the environment manager.
+
+    Args:
+        env_file: Optional path to .env file. If None, default locations are tried.
+
+    Returns:
+        LoadedConfig object with the loaded variables and the environment manager.
+
+    Raises:
+        FileLoadError: If the environment file cannot be loaded.
+    """
+    env_manager = EnvironmentManager()
+    loaded_vars: Dict[str, str] = {}
+    loaded_from_file = False
+
+    if env_file:
+        if not env_file.is_file():
+            raise FileLoadError(f"Specified environment file not found: {env_file}")
+        loaded_vars = load_from_file(env_file)
+        loaded_from_file = True
+    else:
+        # Try to find and load a default .env file
+        for default_path in [Path('.env'), Path('./.env')]:
+            if default_path.is_file():
+                loaded_vars = load_from_file(default_path)
+                loaded_from_file = True
+                break
+
+    if loaded_from_file and loaded_vars:
+        # Apply loaded variables to the environment
+        load_dotenv(dotenv_path=env_file if env_file else None, override=True)
+        # Update our manager with what was loaded
+        apply_config_to_environment(env_manager, loaded_vars)
+
+    return LoadedConfig(env_manager=env_manager, loaded_vars=loaded_vars)
