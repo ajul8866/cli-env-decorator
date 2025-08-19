@@ -1,48 +1,77 @@
-"""Terminal-related utilities."""
+"""Terminal module for capturing and displaying output."""
 
-import os
-import shutil
-from typing import Optional
+import sys
+from typing import Any
 
-
-def get_terminal_size() -> os.terminal_size:
-    """Get the current terminal size.
-
-    Returns:
-        An os.terminal_size object.
-    """
-    return shutil.get_terminal_size((80, 24))
+from .banner import print_banner
+from .decorator import CommandDecorator
+from .environment import EnvironmentManager
+from .formatter import Formatter
+from .io import IOManager
+from .renderer import FooterRenderer
+from .models import EnvEntry
 
 
-def is_interactive() -> bool:
-    """Check if the terminal is interactive.
+class TerminalManager:
+    """Manages terminal interaction, including command decoration."""
 
-    Returns:
-        True if the terminal is interactive, False otherwise.
-    """
-    return os.isatty(0) and os.isatty(1)
+    def __init__(
+        self,
+        env_manager: EnvironmentManager,
+        formatter: Formatter,
+        io_manager: IOManager,
+        display_keys: list[str] | None = None,
+        display_all: bool = False,
+    ) -> None:
+        """Initialize the TerminalManager with necessary components."""
+        self.env_manager = env_manager
+        self.formatter = formatter
+        self.io_manager = io_manager
+        self.display_keys = display_keys
+        self.display_all = display_all
+        self._renderer = FooterRenderer(formatter=formatter)
 
+    def run_command(self, command: str) -> int:
+        """Execute a command and decorate its output with an environment footer."""
+        if not command:
+            self.io_manager.error("No command provided.")
+            return 1
 
-class TerminalFooter:
-    """Manages the creation and display of a terminal footer."""
+        try:
+            with CommandDecorator() as decorator:
+                self._execute_and_decorate(decorator, command)
+                return 0
+        except Exception as e:
+            self.io_manager.error(f"An unexpected error occurred: {e}")
+            return 1
 
-    def __init__(self, content: str, *, padding: int = 1) -> None:
-        """Initialize the footer.
+    def _execute_and_decorate(self, decorator: CommandDecorator, command: str) -> None:
+        """Execute the command and apply the decoration."""
+        # Determine which entries to display
+        if self.display_all:
+            entries_to_display = self.env_manager.get_all_entries()
+        else:
+            # Default to an empty list if no keys are specified, showing nothing.
+            keys_to_display = self.display_keys if self.display_keys is not None else []
+            entries_to_display = [
+                EnvEntry(key=key, value=self.env_manager.get(key, ""))
+                for key in keys_to_display
+            ]
 
-        Args:
-            content: The string content to display in the footer.
-            padding: Number of newlines to add before and after the content.
-        """
-        self.content = content
-        self.padding = padding
+        # Render the footer lines
+        footer_lines = self._renderer.render(entries_to_display)
 
-    def render(self) -> str:
-        """Render the footer as a string.
+        # Set the footer on the decorator
+        if footer_lines:
+            decorator.set_footer(footer_lines)
+        else:
+            # No footer to display
+            decorator.set_footer([])
 
-        Returns:
-            The formatted footer string.
-        """
-        if not self.content:
-            return ""
-        padding_str = "\n" * self.padding
-        return f"\n{padding_str}{self.content}{padding_str}"
+        # Execute the command
+        self.io_manager.info(f"Executing: {command}")
+        sys.exit(command)
+
+    def display_banner(self) -> None:
+        """Display the application banner."""
+        print_banner()
