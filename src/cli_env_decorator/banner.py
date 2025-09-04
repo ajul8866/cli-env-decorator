@@ -1,80 +1,209 @@
-import logging
-import sys
-from functools import wraps
-from typing import Callable, Any
+"""Banner display functionality for CLI environment decorator."""
 
-from .io import SupportsWrite
-from .terminal import is_terminal, get_terminal_size
-
-
-def _write_with_check(stream: SupportsWrite, message: str) -> None:
-    """Safely write message to a stream, handling potential errors."""
-    try:
-        stream.write(message)
-    except Exception:
-        # Silently fail to avoid crashing the application if logging is not possible
-        pass
+from typing import Optional, List
+from .terminal import EscapeSequences, format_text, get_terminal_info, TTYDetector
+from .models import DisplayConfig, EnvironmentVariable
+from .io import get_terminal_width
 
 
-def _get_logger(name: str) -> logging.Logger:
-    """Get or create a logger with the given name."""
-    return logging.getLogger(f"cli_env_decorator.{name}")
+class BannerRenderer:
+    """Renders environment information as a terminal banner."""
 
+    def __init__(self, config: DisplayConfig):
+        self.config = config
+        self.term_info = get_terminal_info()
 
-def log_banner(message: str, logger_name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Decorator to log a banner message for a function's execution.
+    def _get_label(self, env_var: EnvironmentVariable) -> str:
+        """Get the formatted label for an environment variable."""
+        label = env_var.display_name or env_var.key.split(':')[-1]
+        if self.config.style.label_format:
+            label = self.config.style.label_format.format(label=label)
+        return label
 
-    This decorator logs a formatted message before and after the execution of
-    the decorated function. The message is only logged if the output stream
-    is a TTY.
+    def _get_value(self, env_var: EnvironmentVariable) -> str:
+        """Get the formatted value for an environment variable."""
+        value = env_var.value
+        if not value:
+            return ''
 
-    Args:
-        message: The core message to display in the banner.
-        logger_name: The name of the logger to use.
+        if env_var.is_secret:
+            value = '*' * min(len(value), 8)
 
-    Returns:
-        A decorator that can be applied to a callable.
-    """
-    def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
-        @wraps(func)
-        def wrapper(*args: Any, **kwargs: Any) -> Any:
-            # Early exit if not in an interactive terminal to avoid clutter in logs
-            if not is_terminal(sys.stderr):
-                return func(*args, **kwargs)
+        if self.config.style.value_format:
+            value = self.config.style.value_format.format(value=value)
 
-            logger = _get_logger(logger_name)
+        return value
 
-            # Try getting terminal size, but fall back to a default if it fails
-            try:
-                term_width = get_terminal_size().columns
-            except Exception:
-                term_width = 80
+    def _format_pair(self, label: str, value: str) -> str:
+        """Format a key-value pair with colors and styling."""
+        if not value:
+            return label
 
-            # Construct the pre-execution banner
-            padding = 4
-            if term_width > len(message) + 2 * padding:
-                border = '#' * term_width
-                msg_line = f"#{' ' * ((term_width - len(message) - 2) // 2)}{message}{' ' * ((term_width - len(message) - 2) // 2)}#"
-                # Adjust for odd length differences
-                if len(msg_line) < term_width:
-                    msg_line = msg_line[:-1] + ' #'
+        # Apply colors if supported
+        if self.term_info.supports_color:
+            label = format_text(
+                label,
+                self.config.style.label_color,
+                self.config.style.label_style
+            )
+            value = format_text(
+                value,
+                self.config.style.value_color,
+                self.config.style.value_style
+            )
+
+        return f"{label}: {value}"
+
+    def _render_line(self, env_vars: List[EnvironmentVariable]) -> str:
+        """Render a single line of environment variables."""
+        pairs = []
+        for env_var in env_vars:
+            label = self._get_label(env_var)
+            value = self._get_value(env_var)
+            pairs.append(self._format_pair(label, value))
+
+        separator = self.config.style.separator or ' | '
+        return separator.join(pairs)
+
+    def _create_border(self, width: int, char: str = '-') -> str:
+        """Create a border line."""
+        return char * width
+
+    def render(self, env_vars: List[EnvironmentVariable]) -> Optional[str]:
+        """Render the complete banner."""
+        if not env_vars:
+            return None
+
+        # Group variables by line
+        lines = []
+        current_line = []
+        current_length = 0
+
+        for var in env_vars:
+            label = self._get_label(var)
+            value = self._get_value(var)
+            pair_text = f"{label}: {value}" if value else label
+            pair_length = len(pair_text)
+
+            if current_line:
+                # Add separator length
+                pair_length += len(self.config.style.separator or ' | ')
+
+            if current_length + pair_length > self.config.style.max_line_width and current_line:
+                lines.append(current_line)
+                current_line = [var]
+                current_length = len(pair_text)
             else:
-                # Fallback for very small terminals
-                border = f"## {message} ##"
-                msg_line = border
+                current_line.append(var)
+                current_length += pair_length
 
-            # Use logger with level INFO to respect user's logging configuration
-            logger.info(border)
-            logger.info(msg_line)
-            logger.info(border)
+        if current_line:
+            lines.append(current_line)
 
-            try:
-                result = func(*args, **kwargs)
-            finally:
-                # Construct and log the post-execution banner
-                logger.info('#' * term_width)
+        # Render the banner
+        rendered_lines = []
 
-            return result
+        # Add top border if enabled
+        if self.config.style.border_top:
+            border_char = self.config.style.border_char or '-'
+            rendered_lines.append(
+                self._create_border(
+                    self.config.style.max_line_width,
+                    border_char
+                )
+            )
 
-        return wrapper
-    return decorator
+        # Add each line of variables
+        for line_vars in lines:
+            line_text = self._render_line(line_vars)
+            if self.config.style.padding:
+                padding = self.config.style.padding_width or 1
+                line_text = ' ' * padding + line_text + ' ' * padding
+            rendered_lines.append(line_text)
+
+        # Add bottom border if enabled
+        if self.config.style.border_bottom:
+            border_char = self.config.style.border_char or '-'
+            rendered_lines.append(
+                self._create_border(
+                    self.config.style.max_line_width,
+                    border_char
+                )
+            )
+
+        return '\n' + '\n'.join(rendered_lines)
+
+
+class BannerDisplay:
+    """Handles displaying and clearing banners in the terminal."""
+
+    def __init__(self, config: DisplayConfig):
+        self.config = config
+        self.renderer = BannerRenderer(config)
+        self._current_lines = 0
+
+    def show(self, env_vars: List[EnvironmentVariable]) -> str:
+        """Display the banner and return the displayed content."""
+        if not TTYDetector.is_safe_for_ansi():
+            return ''
+
+        banner = self.renderer.render(env_vars)
+        if not banner:
+            return ''
+
+        # Move cursor down if we're not at the bottom
+        if self.config.style.position == 'bottom':
+            # Save cursor position
+            print(EscapeSequences.CURSOR_SAVE, end='', flush=True)
+
+            # Move to bottom of terminal
+            term_height = get_terminal_width()
+            # Move down to bottom - banner height
+            lines = banner.count('\n') + 1
+            for _ in range(term_height - lines):
+                print(EscapeSequences.CURSOR_DOWN.format(n=1), end='', flush=True)
+
+        print(banner, flush=True)
+        self._current_lines = banner.count('\n') + 1
+
+        # Restore cursor if we moved it
+        if self.config.style.position == 'bottom':
+            print(EscapeSequences.CURSOR_RESTORE, end='', flush=True)
+
+        return banner
+
+    def clear(self):
+        """Clear the displayed banner."""
+        if not TTYDetector.is_safe_for_ansi() or self._current_lines == 0:
+            return
+
+        if self.config.style.position == 'bottom':
+            # Save cursor
+            print(EscapeSequences.CURSOR_SAVE, end='', flush=True)
+
+            # Move to bottom
+            term_height = get_terminal_width()
+            for _ in range(term_height - self._current_lines):
+                print(EscapeSequences.CURSOR_DOWN.format(n=1), end='', flush=True)
+
+        # Clear lines
+        for _ in range(self._current_lines):
+            print(EscapeSequences.CURSOR_UP.format(n=1), end='', flush=True)
+            print(EscapeSequences.CLEAR_LINE, end='', flush=True)
+
+        if self.config.style.position == 'bottom':
+            # Restore cursor
+            print(EscapeSequences.CURSOR_RESTORE, end='', flush=True)
+
+        self._current_lines = 0
+
+    def update(self, env_vars: List[EnvironmentVariable]) -> str:
+        """Update the displayed banner with new environment variables."""
+        self.clear()
+        return self.show(env_vars)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.clear()
