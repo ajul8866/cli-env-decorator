@@ -1,91 +1,74 @@
-"""Tests for the renderer module."""
+"""Unit tests for the renderer module.
 
-import io
-from unittest.mock import MagicMock, patch
+This module tests the functionality of the Renderer class, ensuring that
+correctly formatted output is produced based on various inputs and
+configurations.
+"""
 
-import pytest
-
-from cli_env_decorator.exceptions import RenderError
-from cli_env_decorator.formatter import SimpleFormatter
-from cli_env_decorator.renderer import TerminalRenderer, VoidRenderer
-
-
-def test_terminal_renderer_writes_to_stream():
-    """Test that TerminalRenderer correctly writes formatted data to its stream."""
-    formatter = SimpleFormatter()
-    mock_stream = io.StringIO()
-    renderer = TerminalRenderer(formatter=formatter, stream=mock_stream)
-    
-    env_data = {"KEY1": "value1", "KEY2": "value2"}
-    renderer.render(env_data)
-    
-    output = mock_stream.getvalue()
-    assert "KEY1=value1" in output
-    assert "KEY2=value2" in output
+import unittest
+from src.cli_env_decorator.renderer import Renderer
+from src.cli_env_decorator.models import EnvEntry
+from src.cli_env_decorator.defaults import DEFAULT_STYLE
 
 
-def test_terminal_renderer_handles_empty_data():
-    """Test that TerminalRenderer renders nothing with an empty dictionary."""
-    formatter = SimpleFormatter()
-    mock_stream = io.StringIO()
-    renderer = TerminalRenderer(formatter=formatter, stream=mock_stream)
-    
-    renderer.render({})
-    
-    assert mock_stream.getvalue() == ""
+class TestRenderer(unittest.TestCase):
+    """Test cases for the Renderer class."""
+
+    def setUp(self):
+        """Set up a default renderer instance for testing."""
+        self.renderer = Renderer()
+
+    def test_render_with_default_style(self):
+        """Tests rendering with a list of entries using default style."""
+        entries = [
+            EnvEntry(key='DATABASE_URL', value='postgres://user:pass@host/db'),
+            EnvEntry(key='API_KEY', value='12345')
+        ]
+        output = self.renderer.render(entries)
+        
+        self.assertIn('DATABASE_URL', output)
+        self.assertIn('API_KEY', output)
+        self.assertIn('postgres://user:pass@host/db', output)
+        self.assertIn('12345', output)
+        # Check for default border characters
+        self.assertIn('-' * DEFAULT_STYLE['width'], output)
+
+    def test_render_with_empty_list(self):
+        """Tests that rendering an empty list returns an empty string."""
+        output = self.renderer.render([])
+        self.assertEqual(output, '')
+
+    def test_render_with_custom_style(self):
+        """Tests rendering with a custom style configuration."""
+        custom_style = {
+            'border_char': '=',
+            'width': 50,
+            'key_style': {'color': 'blue'},
+            'value_style': {'color': 'red'}
+        }
+        renderer = Renderer(style=custom_style)
+        entries = [EnvEntry(key='CUSTOM_VAR', value='custom_value')]
+        output = renderer.render(entries)
+        
+        self.assertIn('CUSTOM_VAR', output)
+        self.assertIn('custom_value', output)
+        # Check for custom border character and width
+        self.assertIn('=' * custom_style['width'], output)
+        self.assertNotIn('-' * DEFAULT_STYLE['width'], output)
+
+    def test_render_partial_custom_style(self):
+        """Tests rendering with a partial custom style, using defaults for missing parts."""
+        partial_style = {'border_char': '*'}
+        renderer = Renderer(style=partial_style)
+        entries = [EnvEntry(key='TEST_VAR', value='test_value')]
+        output = renderer.render(entries)
+
+        self.assertIn('TEST_VAR', output)
+        # Should use the custom border char
+        self.assertIn('*' * DEFAULT_STYLE['width'], output)
+        # Should not use the default border char
+        self.assertNotIn('-' * DEFAULT_STYLE['width'], output)
 
 
-def test_terminal_renderer_filters_empty_values():
-    """Test that renderer skips entries with None or empty string values."""
-    formatter = SimpleFormatter()
-    mock_stream = io.StringIO()
-    renderer = TerminalRenderer(formatter=formatter, stream=mock_stream)
-    
-    env_data = {
-        "VALID_KEY": "valid_value",
-        "NONE_KEY": None,
-        "EMPTY_KEY": "",
-        "ANOTHER_VALID": "123"
-    }
-    renderer.render(env_data)
-    
-    output = mock_stream.getvalue()
-    assert "VALID_KEY=valid_value" in output
-    assert "ANOTHER_VALID=123" in output
-    assert "NONE_KEY" not in output
-    assert "EMPTY_KEY" not in output
-
-
-def test_terminal_renderer_filters_all_empty_values():
-    """Test that renderer outputs nothing if all values are empty."""
-    formatter = SimpleFormatter()
-    mock_stream = io.StringIO()
-    renderer = TerminalRenderer(formatter=formatter, stream=mock_stream)
-    
-    env_data = {
-        "NONE_KEY": None,
-        "EMPTY_KEY": ""
-    }
-    renderer.render(env_data)
-    
-    assert mock_stream.getvalue() == ""
-
-
-def test_terminal_renderer_raises_on_stream_error():
-    """Test that RenderError is raised when the underlying stream fails."""
-    formatter = SimpleFormatter()
-    mock_stream = MagicMock()
-    mock_stream.write.side_effect = IOError("Broken pipe")
-    renderer = TerminalRenderer(formatter=formatter, stream=mock_stream)
-    
-    with pytest.raises(RenderError, match="Failed to write to output stream"):
-        renderer.render({"KEY": "value"})
-
-
-def test_void_renderer_is_noop():
-    """Test that VoidRenderer does nothing regardless of input."""
-    renderer = VoidRenderer()
-    
-    # Should not raise any errors and produce no output
-    renderer.render({"KEY": "value"})
-    renderer.render({})
+if __name__ == '__main__':
+    unittest.main()

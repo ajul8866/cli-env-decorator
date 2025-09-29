@@ -1,47 +1,73 @@
-from __future__ import annotations
+"""Data models for the cli-env-decorator package.
 
-from dataclasses import dataclass, field
-from typing import Optional, Dict, List, Any
+This module defines the core data structures used throughout the application.
+These models use Pydantic for data validation and settings management,
+ensuring type safety and clear configuration definitions.
+"""
+
+import os
+from typing import Dict, List, Optional
+from pydantic import BaseModel, Field, validator
 
 
-@dataclass
-class EnvVar:
-    """Represents a single environment variable."""
-    name: str
-    value: str
+class DecorationConfig(BaseModel):
+    """Configuration for which environment variables to display.
+
+    Attributes:
+        keys: A list of environment variable keys to display.
+        group: A prefix for grouping variables, used for .NET-style
+               connection strings like 'ConnectionStrings:'.
+    """
+
+    keys: List[str] = Field(default_factory=list)
     group: Optional[str] = None
 
 
-@dataclass
-class DisplayConfig:
-    """Configuration for displaying environment variables."""
-    show_keys: List[str] = field(default_factory=list)
-    hide_keys: List[str] = field(default_factory=list)
-    format_template: str = "{key}: {value}"
-    max_width: int = 80
-    group_separator: str = " | "
+class DecoratorConfig(BaseModel):
+    """Main configuration class for the CLI environment decorator.
+
+    This model holds all user-configurable settings, from file paths to
+    display options. It validates the provided configuration and provides
+ sensible defaults.
+
+    Attributes:
+        source_file: Path to the file containing environment variables (e.g., '.env').
+        decoration: Specific configuration for selecting and grouping variables.
+        display: Configuration for the visual appearance of the decoration.
+    """
+
+    source_file: Optional[str] = None
+    decoration: DecorationConfig = Field(default_factory=DecorationConfig)
+    display: Optional[Dict] = Field(default_factory=dict)
+
+    @validator('source_file')
+    def source_file_must_exist(cls, v):
+        """Validate that the source file exists, if it is provided.
+
+        Args:
+            v: The value of the source_file field.
+
+        Returns:
+            The validated path.
+
+        Raises:
+            ValueError: If the provided path is not an existing file.
+        """
+        if v is not None and not os.path.isfile(v):
+            raise ValueError(f'Source file not found: {v}')
+        return v
 
 
-@dataclass
-class LoadedConfig:
-    """Loaded configuration from config file."""
-    display: DisplayConfig = field(default_factory=DisplayConfig)
-    source_file: str = ".env"
-    groups: Dict[str, List[str]] = field(default_factory=dict)
+class EnvEntry(BaseModel):
+    """Represents a single environment variable key-value pair.
 
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> LoadedConfig:
-        """Create LoadedConfig from dictionary."""
-        display_data = data.get("display", {})
-        display = DisplayConfig(
-            show_keys=display_data.get("show_keys", []),
-            hide_keys=display_data.get("hide_keys", []),
-            format_template=display_data.get("format_template", "{key}: {value}"),
-            max_width=display_data.get("max_width", 80),
-            group_separator=display_data.get("group_separator", " | ")
-        )
-        return cls(
-            display=display,
-            source_file=data.get("source_file", ".env"),
-            groups=data.get("groups", {})
-        )
+    This is a simple, immutable model to ensure clean handling of
+    environment data throughout the application.
+
+    Attributes:
+        key: The name of the environment variable.
+        value: The value of the environment variable.
+    """
+
+    key: str
+    value: str

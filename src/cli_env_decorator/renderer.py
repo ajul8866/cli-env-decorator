@@ -1,67 +1,85 @@
-"""Footer rendering module."""
+"""Module for rendering environment variable decorations in the terminal.
 
-import shutil
-from typing import Dict, List, Tuple
+The renderer takes formatted environment entries and a display style,
+then produces the final string representation that will be printed to
+the terminal. It orchestrates the formatting of each entry and the
+construction of the final decoration block.
+"""
 
-from .environment import EnvironmentManager
-from .formatter import Formatter
+from typing import Dict, List, Optional
 from .models import EnvEntry
+from .formatter import Formatter
 
 
-class FooterRenderer:
-    """Renders the footer to display environment variables."""
+class Renderer:
+    """Renders environment variables into a formatted terminal decoration.
 
-    def __init__(self, formatter: Formatter) -> None:
-        """Initialize the renderer with a specific formatter."""
-        self.formatter = formatter
+    This class is responsible for taking a list of environment entries and a
+    configuration dictionary, and producing a ready-to-print string.
+    It supports different styles for customization.
 
-    def render(
-        self,
-        env_entries: List[EnvEntry],
-        available_width: int | None = None,
-    ) -> List[str]:
-        """Render the footer lines for the given entries.
+    Attributes:
+        formatter: An instance of the Formatter class to handle the
+                   styling of individual entries.
+        style: A dictionary specifying the display style, including colors,
+               padding, and border characters.
+    """
+
+    def __init__(self, style: Optional[Dict] = None):
+        """Initializes the Renderer with a specific display style.
 
         Args:
-            env_entries: The environment entries to display.
-            available_width: The width of the terminal. If None, it's detected.
+            style: A dictionary to configure the appearance of the decoration.
+                   If None, a default style is used. See defaults.py for the
+                   structure of this dictionary.
+        """
+        self.formatter = Formatter()
+        # Apply defaults if style is not provided
+        self.style = style or {}
+
+    def render(self, entries: List[EnvEntry]) -> str:
+        """Renders a list of environment entries into a decoration string.
+
+        The output consists of a top border, the formatted entries,
+        and a bottom border. The style and formatting are determined by
+        the configuration passed to the renderer.
+
+        Args:
+            entries: A list of EnvEntry objects to be displayed.
 
         Returns:
-            A list of strings, where each string is a line for the footer.
+            A string containing the fully formatted decoration, ready for
+            printing to the terminal.
         """
-        if not env_entries:
-            return []
+        if not entries:
+            return ''  # Return an empty string if there are no entries to display
 
-        # 1. Determine terminal width for line breaking logic
-        # If width is 0, treat as unbounded for simplicity.
-        width = available_width if available_width is not None else shutil.get_terminal_size().columns
-        if width <= 0:
-            width = float('inf')
+        lines = []
+        # 1. Add the top border
+        lines.append(self._render_border(self.style.get('border_char', '-')))
 
-        # 2. Group entries by their category (decorator type)
-        categories = self._group_by_category(env_entries)
+        # 2. Format and add each environment entry
+        for entry in entries:
+            lines.append(self.formatter.format(entry))
 
-        # 3. Render each category into formatted strings
-        rendered_strings = []
-        for category, entries in categories.items():
-            formatted_entries = self.formatter.format_category(category, entries)
-            for entry_str in formatted_entries:
-                rendered_strings.append(entry_str)
+        # 3. Add the bottom border
+        lines.append(self._render_border(self.style.get('border_char', '-')))
 
-        # 4. Wrap the rendered strings to fit within the terminal width
-        # For simplicity, we assume the formatter returns strings that don't need further wrapping.
-        # A more complex implementation would split long lines here.
-        return rendered_strings
+        # 4. Join all lines with newline characters
+        return '\n'.join(lines)
 
-    def _group_by_category(self, env_entries: List[EnvEntry]) -> Dict[str, List[EnvEntry]]:
-        """Group environment entries by their decorator/category."""
-        categories: Dict[str, List[EnvEntry]] = {}
-        for entry in env_entries:
-            # The category is the part of the key before the first colon, or the key itself.
-            category, _, subkey = entry.key.partition(":")
-            if not subkey: # If no colon, it's a simple key-value pair
-                category = "General"
-            if category not in categories:
-                categories[category] = []
-            categories[category].append(entry)
-        return categories
+    def _render_border(self, char: str) -> str:
+        """Creates a border string for the decoration.
+
+        The border length is determined by the 'width' setting in the
+        renderer's style configuration.
+
+        Args:
+            char: The character to use for the border line.
+
+        Returns:
+            A string consisting of the border character repeated
+            to the specified width.
+        """
+        width = self.style.get('width', 80)
+        return char * width
