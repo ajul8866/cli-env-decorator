@@ -1,45 +1,25 @@
-"""Custom exceptions for the CLI environment decorator."""
+"""Custom exceptions for CLI environment decorator."""
 
 
-class CliEnvDecoratorError(Exception):
+class CLIEnvDecoratorError(Exception):
     """Base exception for CLI environment decorator."""
-    pass
 
 
-class ConfigFileNotFoundError(CliEnvDecoratorError):
-    """Raised when configuration file is not found."""
-    pass
+class ConfigError(CLIEnvDecoratorError):
+    """Raised when configuration is invalid."""
 
 
-class InvalidConfigError(CliEnvDecoratorError):
-    """Raised when configuration file is invalid."""
-    pass
+class FileError(CLIEnvDecoratorError):
+    """Raised when file operations fail."""
 
 
-class EnvFileNotFoundError(CliEnvDecoratorError):
-    """Raised when environment file is not found."""
-    pass
-
-
-class InvalidEnvFileError(CliEnvDecoratorError):
-    """Raised when environment file has invalid format."""
-    pass
-
-
-class TerminalError(CliEnvDecoratorError):
-    """Raised when terminal operations fail."""
-    pass
-
-
-class RendererError(CliEnvDecoratorError):
-    """Raised when rendering fails."""
-    pass
-
-
-class DisplayError(CliEnvDecoratorError):
-    """Raised when display operations fail."""
-    pass
-
-class ValidationError(CliEnvDecoratorError):
+class ValidationError(CLIEnvDecoratorError):
     """Raised when validation fails."""
-    pass
+
+
+class RenderError(CLIEnvDecoratorError):
+    """Raised when rendering fails."""
+
+
+class TerminalError(CLIEnvDecoratorError):
+    """Raised when terminal operations fail."""
