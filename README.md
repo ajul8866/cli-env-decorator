@@ -4,4 +4,4 @@ A CLI tool to fetch and display environment secrets from a file into terminal de
 
 ## Updates
 
-Commit 74: refactor
+Commit 77
