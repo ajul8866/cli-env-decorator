@@ -1,131 +1,222 @@
-"""Environment variable loading utilities.
+"""Loader module for reading environment variables from various file formats."""
 
-This module provides functions to load environment variables from various sources,
-including .env files and .NET-style configuration files.
-"""
-
+import json
+import os
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from typing import Any, Dict, List, Optional, Union
 
-from dotenv import dotenv_values, load_dotenv
+import yaml
+from dotenv import dotenv_values
 
-from .exceptions import FileLoadError, InvalidConfigError
-from .environment import EnvironmentManager
-from .models import LoadedConfig
-from .defaults import DEFAULT_ENCODING
-
-
-def load_from_file(file_path: Path) -> Dict[str, str]:
-    """Load environment variables from a specified file.
-
-    Args:
-        file_path: Path to the environment file.
-
-    Returns:
-        Dictionary of key-value pairs from the file.
-
-    Raises:
-        FileLoadError: If the file cannot be loaded.
-    """
-    if not file_path.is_file():
-        raise FileLoadError(f"Environment file not found: {file_path}")
-
-    try:
-        # Use dotenv_values to read without modifying os.environ
-        env_vars = dotenv_values(str(file_path), encoding=DEFAULT_ENCODING)
-        # dotenv_values returns a dict with strings, but values can be None for empty lines
-        return {k: v for k, v in env_vars.items() if v is not None}
-    except Exception as e:
-        raise FileLoadError(f"Failed to load environment file {file_path}: {e}")
+from cli_env_decorator.exceptions import ConfigError
+from cli_env_decorator.models import VariableInfo
 
 
-def flatten_dotnet_config(config_dict: Dict[str, Any], parent_key: str = '', sep: str = ':') -> Dict[str, str]:
-    """Flatten a nested dictionary into a .NET-style key-value mapping.
+class EnvironmentLoader:
+    """Handles loading environment variables from various file formats."""
 
-    Args:
-        config_dict: The nested dictionary to flatten.
-        parent_key: The parent key for nested items.
-        sep: Separator for joining keys.
+    def __init__(self, file_path: Union[str, Path]):
+        """Initialize the loader with a file path.
+        
+        Args:
+            file_path: Path to the environment file
+        """
+        self.file_path = Path(file_path)
+        self._validate_file()
 
-    Returns:
-        Flattened dictionary with string keys and values.
+    def _validate_file(self) -> None:
+        """Validate that the file exists and is readable."""
+        if not self.file_path.exists():
+            raise ConfigError(f"Environment file not found: {self.file_path}")
+        if not self.file_path.is_file():
+            raise ConfigError(f"Path is not a file: {self.file_path}")
+        if not os.access(self.file_path, os.R_OK):
+            raise ConfigError(f"File is not readable: {self.file_path}")
 
-    Raises:
-        InvalidConfigError: If the structure is not as expected.
-    """
-    items = []
-    for key, value in config_dict.items():
-        new_key = f"{parent_key}{sep}{key}" if parent_key else key
-        if isinstance(value, dict):
-            items.extend(flatten_dotnet_config(value, new_key, sep).items())
+    def load_variables(self) -> Dict[str, str]:
+        """Load variables from the file based on its format.
+        
+        Returns:
+            Dictionary of variable names to values
+        """
+        suffix = self.file_path.suffix.lower()
+        
+        if suffix == '.env':
+            return self._load_env_file()
+        elif suffix in ('.yml', '.yaml'):
+            return self._load_yaml_file()
+        elif suffix == '.json':
+            return self._load_json_file()
+        elif suffix in ('.ini', '.cfg', '.conf'):
+            return self._load_ini_file()
         else:
-            # Ensure all values are strings
-            try:
-                items.append((new_key, str(value)))
-            except Exception as e:
-                raise InvalidConfigError(f"Cannot convert value for key '{new_key}' to string: {e}")
-    return dict(items)
+            raise ConfigError(f"Unsupported file format: {suffix}")
+
+    def _load_env_file(self) -> Dict[str, str]:
+        """Load variables from a .env file."""
+        try:
+            return dotenv_values(self.file_path)
+        except Exception as e:
+            raise ConfigError(f"Error loading .env file: {e}")
+
+    def _load_yaml_file(self) -> Dict[str, str]:
+        """Load variables from a YAML file."""
+        try:
+            with open(self.file_path, 'r', encoding='utf-8') as f:
+                data = yaml.safe_load(f) or {}
+            
+            if not isinstance(data, dict):
+                raise ConfigError("YAML file must contain a dictionary")
+            
+            return self._flatten_dict(data)
+        except yaml.YAMLError as e:
+            raise ConfigError(f"Invalid YAML format: {e}")
+        except Exception as e:
+            raise ConfigError(f"Error loading YAML file: {e}")
+
+    def _load_json_file(self) -> Dict[str, str]:
+        """Load variables from a JSON file."""
+        try:
+            with open(self.file_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            
+            if not isinstance(data, dict):
+                raise ConfigError("JSON file must contain a dictionary")
+            
+            return self._flatten_dict(data)
+        except json.JSONDecodeError as e:
+            raise ConfigError(f"Invalid JSON format: {e}")
+        except Exception as e:
+            raise ConfigError(f"Error loading JSON file: {e}")
+
+    def _load_ini_file(self) -> Dict[str, str]:
+        """Load variables from an INI file."""
+        try:
+            import configparser
+            
+            config = configparser.ConfigParser()
+            config.read(self.file_path, encoding='utf-8')
+            
+            result: Dict[str, str] = {}
+            for section in config.sections():
+                for key, value in config[section].items():
+                    # Use section:key format for INI files
+                    result[f"{section}:{key}"] = str(value)
+            
+            return result
+        except Exception as e:
+            raise ConfigError(f"Error loading INI file: {e}")
+
+    def _flatten_dict(self, data: Dict[str, Any], prefix: str = '', separator: str = ':') -> Dict[str, str]:
+        """Flatten nested dictionary using separator for keys.
+        
+        Args:
+            data: Dictionary to flatten
+            prefix: Prefix for nested keys
+            separator: Separator for nested keys (default: ':' for .NET style)
+            
+        Returns:
+            Flattened dictionary with string values
+        """
+        result: Dict[str, str] = {}
+        
+        for key, value in data.items():
+            new_key = f"{prefix}{separator}{key}" if prefix else key
+            
+            if isinstance(value, dict):
+                result.update(self._flatten_dict(value, new_key, separator))
+            else:
+                result[new_key] = str(value)
+        
+        return result
+
+    @staticmethod
+    def get_supported_formats() -> List[str]:
+        """Get list of supported file formats.
+        
+        Returns:
+            List of supported file extensions
+        """
+        return ['.env', '.yml', '.yaml', '.json', '.ini', '.cfg', '.conf']
 
 
-def merge_configs(configs: List[Dict[str, str]]) -> Dict[str, str]:
-    """Merge a list of configuration dictionaries.
+class VariableFilter:
+    """Filters and processes loaded variables based on configuration."""
 
-    Args:
-        configs: List of dictionaries to merge.
+    def __init__(self, variables: Dict[str, str], var_info: List[VariableInfo]):
+        """Initialize the filter with variables and configuration.
+        
+        Args:
+            variables: Loaded environment variables
+            var_info: Configuration for variables to display
+        """
+        self.variables = variables
+        self.var_info = var_info
 
-    Returns:
-        Merged dictionary with later configs overriding earlier ones.
-    """
-    merged = {}
-    for config in configs:
-        merged.update(config)
-    return merged
+    def filter_variables(self) -> List[VariableInfo]:
+        """Filter variables based on configuration.
+        
+        Returns:
+            List of VariableInfo objects with actual values
+        """
+        result: List[VariableInfo] = []
+        
+        for info in self.var_info:
+            if info.key in self.variables:
+                # Update the value with the actual environment variable value
+                updated_info = VariableInfo(
+                    key=info.key,
+                    value=self.variables[info.key],
+                    display_name=info.display_name,
+                    group=info.group,
+                    show_value=info.show_value,
+                    transform=info.transform
+                )
+                result.append(updated_info)
+            elif info.key.startswith('*') and info.key.endswith('*'):
+                # Handle wildcard patterns
+                pattern = info.key[1:-1]
+                matches = [
+                    k for k in self.variables.keys()
+                    if pattern in k
+                ]
+                for match in matches:
+                    updated_info = VariableInfo(
+                        key=match,
+                        value=self.variables[match],
+                        display_name=info.display_name or match,
+                        group=info.group,
+                        show_value=info.show_value,
+                        transform=info.transform
+                    )
+                    result.append(updated_info)
+        
+        return result
 
-
-def apply_config_to_environment(env_manager: EnvironmentManager, config: Dict[str, str]) -> None:
-    """Apply a configuration dictionary to the environment manager.
-
-    Args:
-        env_manager: Environment manager instance.
-        config: Dictionary of key-value pairs to apply.
-    """
-    for key, value in config.items():
-        env_manager.set_variable(key, value)
-
-
-def load_and_apply_environment(env_file: Optional[Path] = None) -> LoadedConfig:
-    """Load environment from .env file and apply it to the environment manager.
-
-    Args:
-        env_file: Optional path to .env file. If None, default locations are tried.
-
-    Returns:
-        LoadedConfig object with the loaded variables and the environment manager.
-
-    Raises:
-        FileLoadError: If the environment file cannot be loaded.
-    """
-    env_manager = EnvironmentManager()
-    loaded_vars: Dict[str, str] = {}
-    loaded_from_file = False
-
-    if env_file:
-        if not env_file.is_file():
-            raise FileLoadError(f"Specified environment file not found: {env_file}")
-        loaded_vars = load_from_file(env_file)
-        loaded_from_file = True
-    else:
-        # Try to find and load a default .env file
-        for default_path in [Path('.env'), Path('./.env')]:
-            if default_path.is_file():
-                loaded_vars = load_from_file(default_path)
-                loaded_from_file = True
-                break
-
-    if loaded_from_file and loaded_vars:
-        # Apply loaded variables to the environment
-        load_dotenv(dotenv_path=env_file if env_file else None, override=True)
-        # Update our manager with what was loaded
-        apply_config_to_environment(env_manager, loaded_vars)
-
-    return LoadedConfig(env_manager=env_manager, loaded_vars=loaded_vars)
+    @staticmethod
+    def apply_transform(value: str, transform: Optional[str]) -> str:
+        """Apply transformation to a value.
+        
+        Args:
+            value: Original value
+            transform: Transformation type
+            
+        Returns:
+            Transformed value
+        """
+        if not transform:
+            return value
+        
+        if transform.lower() == 'upper':
+            return value.upper()
+        elif transform.lower() == 'lower':
+            return value.lower()
+        elif transform.lower() == 'title':
+            return value.title()
+        elif transform.lower() == 'hide':
+            # Hide all but first and last characters
+            if len(value) <= 2:
+                return '*' * len(value)
+            return f"{value[0]}{'*' * (len(value) - 2)}{value[-1]}"
+        else:
+            return value
