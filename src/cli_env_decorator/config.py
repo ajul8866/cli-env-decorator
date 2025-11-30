@@ -1,145 +1,84 @@
-"""Configuration management for cli-env-decorator."""
+"""Configuration management for the CLI environment decorator."""
 
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 
-import yaml
+from .exceptions import ConfigFileError
+from .io import get_project_root, load_json_file
+from .loader import load_config_file
+from .models import Config
 
-from .exceptions import ConfigError
-from .models import FilterConfig, StyleConfig, DecoratorConfig
 
-
-def _find_config_file() -> Optional[Path]:
-    """Find the configuration file in the current directory or home directory."""
-    config_name = ".env-decorator.yml"
-    cwd_config = Path.cwd() / config_name
-    home_config = Path.home() / config_name
-
-    if cwd_config.exists():
-        return cwd_config
-    elif home_config.exists():
-        return home_config
+def find_config_file(start_path: Optional[Path] = None) -> Optional[Path]:
+    """Find the configuration file in the directory hierarchy.
+    
+    Args:
+        start_path: Starting directory for the search. Defaults to current directory.
+        
+    Returns:
+        Path to the config file if found, None otherwise.
+    """
+    if start_path is None:
+        start_path = Path.cwd()
+        
+    # Try to find config file in current directory and up the hierarchy
+    current = start_path.resolve()
+    project_root = get_project_root()
+    
+    while True:
+        config_path = current / "cli_env_decorator.json"
+        if config_path.exists():
+            return config_path
+            
+        if current == project_root or current.parent == current:
+            break
+        current = current.parent
+        
     return None
 
 
-def _load_yaml_config(path: Path) -> Dict[str, Any]:
-    """Load configuration from a YAML file."""
-    try:
-        with open(path, "r") as f:
-            config = yaml.safe_load(f) or {}
-        return config
-    except yaml.YAMLError as e:
-        raise ConfigError(f"Invalid YAML in {path}: {e}")
-    except Exception as e:
-        raise ConfigError(f"Could not read config file {path}: {e}")
-
-
-def _merge_with_defaults(config: Dict[str, Any]) -> Dict[str, Any]:
-    """Merge loaded config with default values."""
-    from . import defaults
-    
-    merged = {"style": {}, "filter": {}}
-    
-    # Merge style config
-    if "style" in config:
-        merged["style"].update(defaults.STYLE_CONFIG)
-        merged["style"].update(config["style"])
-    else:
-        merged["style"] = defaults.STYLE_CONFIG.copy()
-    
-    # Merge filter config
-    if "filter" in config:
-        if "include_patterns" in config["filter"]:
-            merged["filter"]["include_patterns"] = config["filter"]["include_patterns"]
-        else:
-            merged["filter"]["include_patterns"] = defaults.DEFAULT_INCLUDE_PATTERNS
-            
-        if "exclude_patterns" in config["filter"]:
-            merged["filter"]["exclude_patterns"] = config["filter"]["exclude_patterns"]
-        else:
-            merged["filter"]["exclude_patterns"] = defaults.DEFAULT_EXCLUDE_PATTERNS
-            
-        if "max_items" in config["filter"]:
-            merged["filter"]["max_items"] = config["filter"]["max_items"]
-        else:
-            merged["filter"]["max_items"] = defaults.DEFAULT_MAX_ITEMS
-    else:
-        merged["filter"] = {
-            "include_patterns": defaults.DEFAULT_INCLUDE_PATTERNS,
-            "exclude_patterns": defaults.DEFAULT_EXCLUDE_PATTERNS,
-            "max_items": defaults.DEFAULT_MAX_ITEMS,
-        }
-    
-    # Add env_file path if present
-    if "env_file" in config:
-        merged["env_file"] = config["env_file"]
-    else:
-        merged["env_file"] = None
-        
-    return merged
-
-
-def _create_config_model(config_dict: Dict[str, Any]) -> DecoratorConfig:
-    """Create a DecoratorConfig from a dictionary."""
-    style_config = StyleConfig(**config_dict["style"])
-    filter_config = FilterConfig(**config_dict["filter"])
-    
-    return DecoratorConfig(
-        env_file=config_dict.get("env_file"),
-        style=style_config,
-        filter=filter_config,
-    )
-
-
-def load_config(path: Optional[str] = None) -> DecoratorConfig:
-    """Load and return configuration.
+def load_config(config_file: Optional[Union[str, Path]] = None) -> Config:
+    """Load configuration from file or create default config.
     
     Args:
-        path: Optional path to the config file. If not provided,
-              will search for .env-decorator.yml in current or home directory.
-              
-    Returns:
-        DecoratorConfig: The loaded configuration
+        config_file: Optional path to the config file.
         
-    Raises:
-        ConfigError: If config file cannot be loaded or parsed
+    Returns:
+        Config object with loaded settings.
     """
-    config_path = None
-    
-    if path:
-        config_path = Path(path)
-        if not config_path.exists():
-            raise ConfigError(f"Config file not found: {config_path}")
-    else:
-        config_path = _find_config_file()
-    
-    if config_path:
-        config_dict = _load_yaml_config(config_path)
-    else:
-        config_dict = {}
-    
-    # Get env_file from environment if not in config
-    if "env_file" not in config_dict and "CLI_DECORATOR_ENV_FILE" in os.environ:
-        config_dict["env_file"] = os.environ["CLI_DECORATOR_ENV_FILE"]
-    
-    merged_config = _merge_with_defaults(config_dict)
-    return _create_config_model(merged_config)
+    # Try to find config file if not specified
+    if config_file is None:
+        config_file = find_config_file()
+        
+    # Load config if file exists
+    if config_file and Path(config_file).exists():
+        try:
+            config_data = load_json_file(config_file)
+            return Config(**config_data)
+        except Exception as e:
+            raise ConfigFileError(f"Failed to load config from {config_file}: {e}")
+            
+    # Return default config if no file found
+    return Config()
 
 
-def get_default_config() -> DecoratorConfig:
-    """Get the default configuration without loading any files."""
-    from . import defaults
+def save_config(config: Config, config_file: Optional[Union[str, Path]] = None) -> None:
+    """Save configuration to a JSON file.
     
-    style_config = StyleConfig(**defaults.STYLE_CONFIG)
-    filter_config = FilterConfig(
-        include_patterns=defaults.DEFAULT_INCLUDE_PATTERNS,
-        exclude_patterns=defaults.DEFAULT_EXCLUDE_PATTERNS,
-        max_items=defaults.DEFAULT_MAX_ITEMS,
-    )
+    Args:
+        config: Config object to save.
+        config_file: Optional path where to save the config.
+    """
+    import json
     
-    return DecoratorConfig(
-        env_file=None,
-        style=style_config,
-        filter=filter_config,
-    )
+    if config_file is None:
+        config_file = Path.cwd() / "cli_env_decorator.json"
+        
+    config_path = Path(config_file)
+    
+    try:
+        with open(config_path, 'w', encoding='utf-8') as f:
+            json.dump(config.dict(), f, indent=2)
+    except (IOError, OSError) as e:
+        raise ConfigFileError(f"Failed to save config to {config_file}: {e}")
